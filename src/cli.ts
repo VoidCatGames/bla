@@ -15,7 +15,7 @@ import { verifyManifestFile } from "./core/manifest-verify.js";
 import type { ProtectionIntensity } from "./core/types.js";
 import { auditTarget } from "./engine/auditor.js";
 import { protectTarget, resolveProtectOutputPath, writeFileAtomicSync } from "./engine/protector.js";
-import { expandSiblingGlobs } from "./core/sibling-globs.js";
+import { expandSiblingGlobsWithStatus } from "./core/sibling-globs.js";
 import { verifyTarget } from "./engine/verifier.js";
 import { defendTarget } from "./engine/defender.js";
 import {
@@ -26,7 +26,7 @@ import {
 import { loadApplyState, resolveApplyStateDirectory, type HardenApplyReport } from "./engine/harden-apply.js";
 import { sha256File } from "./engine/run-evidence.js";
 import { registerBlaOutput } from "./core/output-registry.js";
-import { lintLaneIndependence } from "./engine/lane-independence-lint.js";
+import { lintLaneIndependenceFile } from "./engine/lane-independence-lint.js";
 import { lintSealCommitmentFile } from "./engine/seal-commitment-lint.js";
 import { lintWasmParamCarrierFile } from "./engine/wasm-param-carrier-lint.js";
 import { lintPanelDeriveAbiFile } from "./engine/panel-derive-abi-lint.js";
@@ -134,7 +134,7 @@ Options:
   --allow-wasm-xor-mask-sidecar  Allow bankrupt despite WASM XOR-mask-beside-blob packs (round-6); OFF by default
   --allow-wasm-seal-xor-known-plaintext  Allow bankrupt despite seal.revision XOR known-plaintext packs (round-7); OFF by default
   --lang <c|rust|go>          Target language for emit-headers (default: c)
-  --fail-under <n>            Exit 2 when the score fails the gate: defense score < n (defend/verify) or audit exposure score > n (audit)
+  --fail-under <n>            Exit 2 when the score fails the gate: defense score < n (defend/verify) or exposure score > n (audit/protect)
   --client <id>               Agent client ID for setup/uninstall (repeatable: claude_code, cursor, codex, etc.)
   --all-detected              Configure all detected coding agents on this machine
   --all-clients               Configure all 10 supported coding agents (including undetected)
@@ -612,6 +612,26 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     argErrors.push("--max-artifacts / --offset are only supported by the harden command");
   }
 
+  // `defend`, `protect`, `init` and `emit-headers -o` all write; none of them
+  // implements a preview. Accepting `--dry-run` there made a "preview" write a
+  // real artifact, which is the destructive direction this parser refuses
+  // elsewhere (protect + manifest, --max-artifacts outside harden).
+  if (
+    dryRun &&
+    (command === "defend" ||
+      command === "protect" ||
+      command === "init" ||
+      (command === "emit-headers" && output !== undefined))
+  ) {
+    argErrors.push(
+      command === "defend" || command === "protect"
+        ? `--dry-run is not implemented for '${command}' and would still write its output; use 'bla harden --dry-run' for a zero-write preview`
+        : command === "emit-headers"
+          ? "--dry-run is not implemented for 'emit-headers' and would still write its output; omit -o/--output to preview it on stdout"
+          : `--dry-run is not implemented for '${command}' and would still write its output`,
+    );
+  }
+
   return {
     command,
     positionals,
@@ -680,14 +700,14 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
  * output's directory (what the shipped self-seal preamble resolves at runtime).
  * Exported for tests.
  */
-export function resolveSelfSealSiblingPaths(options: {
+export function resolveSelfSealSiblingPathsWithStatus(options: {
   readonly root: string;
   readonly globs: readonly string[];
   readonly targetPath: string;
   readonly outputPath?: string;
   readonly inPlace?: boolean;
-}): string[] {
-  if (options.globs.length === 0) return [];
+}): { readonly paths: string[]; readonly truncated: boolean } {
+  if (options.globs.length === 0) return { paths: [], truncated: false };
   const absTarget = resolve(options.targetPath);
   const absOutput = resolveProtectOutputPath(
     absTarget,
@@ -695,10 +715,23 @@ export function resolveSelfSealSiblingPaths(options: {
     options.inPlace === true,
   );
   const base = dirname(absOutput);
-  return expandSiblingGlobs(options.root, options.globs)
+  const expanded = expandSiblingGlobsWithStatus(options.root, options.globs);
+  const paths = expanded.paths
     .filter((abs) => abs !== absOutput && abs !== absTarget)
     .map((abs) => relative(base, abs).split(sep).join("/"))
     .filter((rel) => rel.length > 0 && rel !== ".");
+  return { paths, truncated: expanded.truncated };
+}
+
+/** Backwards-compatible wrapper that drops the truncation status. */
+export function resolveSelfSealSiblingPaths(options: {
+  readonly root: string;
+  readonly globs: readonly string[];
+  readonly targetPath: string;
+  readonly outputPath?: string;
+  readonly inPlace?: boolean;
+}): string[] {
+  return resolveSelfSealSiblingPathsWithStatus(options).paths;
 }
 
 /** Merge CLI and .blarc WASM export preservation lists without duplicates. */
@@ -732,15 +765,26 @@ function previewHardenRestore(directory: string): HardenApplyReport {
   const removed: string[] = [];
   const skippedModified: string[] = [];
   const missingBackups: string[] = [];
+  const unreadable: string[] = [];
   for (const file of state.files) {
     const path = join(root, file.relativePath);
     let current: string | undefined;
     let missing = false;
     try {
-      if (!statSync(path).isFile()) continue;
+      if (!statSync(path).isFile()) {
+        // Present, but not the regular file the promotion wrote: the real
+        // restore refuses to hash it. A preview that skipped it read as clean.
+        unreadable.push(`${file.relativePath}: not a regular file`);
+        continue;
+      }
       current = sha256File(path);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT" || file.originalSha256 === null) continue;
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT") {
+        unreadable.push(`${file.relativePath}: ${code ?? "unreadable"}`);
+        continue;
+      }
+      if (file.originalSha256 === null) continue;
       missing = true;
     }
     if (!missing) {
@@ -764,13 +808,23 @@ function previewHardenRestore(directory: string): HardenApplyReport {
     }
     missingBackups.push(file.relativePath);
   }
+  const problems = [
+    ...(missingBackups.length > 0 ? [`Backups missing or damaged for ${missingBackups.join(", ")}`] : []),
+    ...(unreadable.length > 0 ? [`Cannot inspect ${unreadable.join(", ")}`] : []),
+  ];
   return {
-    status: missingBackups.length ? "failed" : restored.length || removed.length ? "planned" : "nothing-to-restore",
-    ...(missingBackups.length ? { reason: `Backups missing or damaged for ${missingBackups.join(", ")}` } : {}),
+    status:
+      problems.length > 0
+        ? "failed"
+        : restored.length || removed.length
+          ? "planned"
+          : "nothing-to-restore",
+    ...(problems.length > 0 ? { reason: problems.join("; ") } : {}),
     restored,
     removed,
     skippedModified,
     backupDirectory,
+    ...(unreadable.length > 0 ? { unreadable } : {}),
   };
 }
 
@@ -931,6 +985,11 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
           if (!parsed.json && (restored.skippedModified?.length ?? 0) > 0) {
             console.log(
               `${parsed.dryRun ? "Would leave alone" : "Left alone"} (changed since apply, e.g. rebuilt): ${(restored.skippedModified ?? []).map((f) => sanitizeTerminalText(f)).join(", ")}`,
+            );
+          }
+          if (!parsed.json && (restored.unreadable?.length ?? 0) > 0) {
+            console.log(
+              `Cannot inspect (the real restore fails here): ${(restored.unreadable ?? []).map((f) => sanitizeTerminalText(f)).join(", ")}`,
             );
           }
           return restored.status === "failed" ? 2 : 0;
@@ -1165,8 +1224,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
           console.error("Error: Missing <file> path for `bla lint-lanes <file>`.");
           return 1;
         }
-        const source = readFileSync(resolve(target), "utf8");
-        const report = lintLaneIndependence(source);
+        const report = lintLaneIndependenceFile(resolve(target));
         if (parsed.json) {
           console.log(JSON.stringify(report, null, 2));
         } else {
@@ -1388,6 +1446,16 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
           return 1;
         }
         const resolved = resolveProjectSeed(process.cwd(), parsed.seed, parsed.configPath);
+        const siblingGlobStatus =
+          parsed.selfSealSiblingGlobs.length > 0
+            ? resolveSelfSealSiblingPathsWithStatus({
+                root: process.cwd(),
+                globs: parsed.selfSealSiblingGlobs,
+                targetPath: target,
+                outputPath: parsed.output ?? loaded.config.output,
+                inPlace: parsed.inPlace,
+              })
+            : undefined;
         const res = protectTarget({
           inputPath: target,
           ...((parsed.output ?? loaded.config.output) !== undefined
@@ -1403,16 +1471,8 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
           weaveDecoys: parsed.weaveDecoys || loaded.config.weaveDecoys === true,
           selfSeal: parsed.selfSeal || loaded.config.selfSeal === true,
           ...(parsed.selfSealAllowInspector ? { selfSealAllowInspector: true } : {}),
-          ...(parsed.selfSealSiblingGlobs.length > 0
-            ? {
-                selfSealSiblingPaths: resolveSelfSealSiblingPaths({
-                  root: process.cwd(),
-                  globs: parsed.selfSealSiblingGlobs,
-                  targetPath: target,
-                  outputPath: parsed.output ?? loaded.config.output,
-                  inPlace: parsed.inPlace,
-                }),
-              }
+          ...(siblingGlobStatus !== undefined
+            ? { selfSealSiblingPaths: siblingGlobStatus.paths }
             : {}),
           sidecarEntangle: parsed.sidecarEntangle || loaded.config.sidecarEntangle === true,
           ...(parsed.sqliteEvalTrap || loaded.config.sqliteEvalTrap === true
@@ -1450,13 +1510,39 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
             parsed.allowReleaseHygieneLeak ||
             loaded.config.allowReleaseHygieneLeak === true,
         });
-        registerBlaOutput(res.outputPath);
-        if (parsed.json) console.log(JSON.stringify(res, null, 2));
-        else console.log(formatProtectionResult(res));
+        const finalRes =
+          siblingGlobStatus?.truncated === true
+            ? {
+                ...res,
+                protectionWarnings: [
+                  ...(res.protectionWarnings ?? []),
+                  "self-seal sibling glob expansion stopped at its walk limit; some requested siblings are not integrity-bound.",
+                ],
+              }
+            : res;
+        registerBlaOutput(finalRes.outputPath);
+        if (parsed.json) console.log(JSON.stringify(finalRes, null, 2));
+        else console.log(formatProtectionResult(finalRes));
         // `protectionSkipped` means the engine recorded that a shield did not do
         // its work (e.g. an XML plist whose root is not a <dict>). Reporting
-        // success here lets `bla protect ... && publish` ship that artifact.
-        return res.protectionSkipped !== undefined ? 2 : 0;
+        // success here lets `bla protect ... && publish` ship that artifact, so
+        // every honesty signal the report carries has to reach the exit code:
+        // inline <script> bodies that shipped unprotected, and warnings that say
+        // the output cannot be used as asked (an un-deployable EIP-170 runtime, a
+        // Node-only integrity binding dropped for a browser bundle, a self-seal
+        // sibling glob that stopped at its walk limit).
+        const partialProtection =
+          finalRes.protectionSkipped !== undefined ||
+          finalRes.metrics.inlineScriptsFailed > 0 ||
+          (finalRes.protectionWarnings?.length ?? 0) > 0;
+        if (partialProtection) return 2;
+        // CI gating parity with audit/verify/defend: exposureScore is 0 (fully
+        // shielded) to 100 (completely exposed), so the threshold is inclusive
+        // and a score above it fails the command.
+        if (parsed.failUnder !== undefined && finalRes.afterAudit.exposureScore > parsed.failUnder) {
+          return 2;
+        }
+        return 0;
       }
 
       case "verify": {
@@ -1521,7 +1607,15 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
         if (parsed.json) {
           console.log(JSON.stringify(result, null, 2));
         } else {
-          console.log(`${result.ok ? "VALID" : "INVALID"}: ${sanitizeTerminalText(result.reason)}`);
+          // `ok` speaks for the manifest's signature; the manifest's own
+          // stage-4 verdict is a separate fact a release check must see.
+          const verdictNote =
+            result.verificationPassed === false
+              ? " [verification failed for the run that wrote this manifest]"
+              : "";
+          console.log(
+            `${result.ok ? "VALID" : "INVALID"}: ${sanitizeTerminalText(result.reason)}${verdictNote}`,
+          );
         }
         return result.ok ? 0 : 2;
       }

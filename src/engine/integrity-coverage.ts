@@ -293,27 +293,94 @@ export interface IntegrityCoverageFileReport extends CoverageEvaluation {
   readonly path: string;
   readonly matrix: CoverageMatrix | null;
   readonly parseError?: string;
+  /** True when part of the directory tree could not be listed, so the inventory is incomplete. */
+  readonly truncated?: boolean;
 }
+
+/** Non-blocking warning report for a tree whose matrix inventory has holes. */
+export function buildIntegrityCoverageGapReport(
+  rootPath: string,
+  gaps: readonly string[],
+): IntegrityCoverageFileReport {
+  return {
+    schema: INTEGRITY_COVERAGE_SCHEMA,
+    ok: true,
+    shouldRefuseBankrupt: false,
+    reasons: [],
+    uncoveredNodes: [],
+    uncoveredCheckers: [],
+    missingHashNodes: [],
+    invalidHashNodes: [],
+    checkerCount: 0,
+    truncated: true,
+    oneLineAdvice:
+      `WARNING: integrity-coverage discovery is incomplete (${gaps.length} gap(s)): ` +
+      `${gaps.slice(0, 3).join(", ")}; the inventory is not a clean scan.`,
+    path: rootPath,
+    matrix: null,
+  };
+}
+const SKIP_DIR_NAMES = new Set([
+  "node_modules",
+  ".git",
+  ".hg",
+  ".svn",
+  ".bla-hardened",
+  "coverage",
+  ".next",
+  ".turbo",
+  ".cache",
+  "vendor",
+  "__pycache__",
+  ".venv",
+  "venv",
+  ".tox",
+  ".nox",
+]);
+
+/**
+ * Matrices and directory levels the discovery walk will inspect. The depth cap
+ * matches the sibling lane-independence and release-hygiene walks so ordinary
+ * package layouts (`src/main/java/com/example/app`) are not flagged as cut off.
+ */
+const MAX_DISCOVERY_MATRICES = 32;
+const MAX_DISCOVERY_DEPTH = 8;
 
 /**
  * Discover integrity-coverage.json artifacts under a project tree and evaluate
  * each. Missing matrices are not findings — only present-but-failing matrices
  * refuse bankrupt (migration-safe).
+ *
+ * A directory that cannot be listed reaches `onUnreadableDirectory`; a walk
+ * that stopped at its file or depth cap reaches `onTruncated`. Both mean the
+ * inventory is incomplete, so a caller can say so instead of reporting a clean
+ * gate (AGENTS.md: a truncated scan must stay visible).
  */
 export function discoverAndLintIntegrityCoverage(
   directory: string,
+  options: {
+    readonly onUnreadableDirectory?: (path: string) => void;
+    readonly onTruncated?: (reason: string) => void;
+  } = {},
 ): IntegrityCoverageFileReport[] {
   const abs = resolve(directory);
   const out: IntegrityCoverageFileReport[] = [];
   const stack: { dir: string; depth: number }[] = [{ dir: abs, depth: 0 }];
   let files = 0;
-  while (stack.length && files < 32) {
+  while (stack.length && files < MAX_DISCOVERY_MATRICES) {
     const { dir, depth } = stack.pop()!;
-    if (depth > 5) continue;
+    if (depth > MAX_DISCOVERY_DEPTH) {
+      options.onTruncated?.(`depth limit (${MAX_DISCOVERY_DEPTH}) stopped the walk at ${dir}`);
+      continue;
+    }
+
     let entries: string[] = [];
     try {
       entries = readdirSync(dir);
     } catch {
+      // A directory that cannot be listed is a hole in the inventory, not an
+      // empty directory. Report it so a caller can say the scan was partial.
+      options.onUnreadableDirectory?.(dir);
       continue;
     }
     for (const name of entries) {
@@ -323,9 +390,11 @@ export function discoverAndLintIntegrityCoverage(
       try {
         st = lstatSync(full);
       } catch {
+        options.onUnreadableDirectory?.(full);
         continue;
       }
       if (st.isDirectory()) {
+        if (SKIP_DIR_NAMES.has(name)) continue;
         stack.push({ dir: full, depth: depth + 1 });
         continue;
       }
@@ -373,6 +442,11 @@ export function discoverAndLintIntegrityCoverage(
         });
       }
     }
+  }
+  if (stack.length > 0 && files >= MAX_DISCOVERY_MATRICES) {
+    options.onTruncated?.(
+      `file limit (${MAX_DISCOVERY_MATRICES}) stopped the walk; ${stack.length} director(ies) were not inspected`,
+    );
   }
   return out;
 }

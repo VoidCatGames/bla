@@ -1,5 +1,10 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { compileExcludeMatcher } from "../src/core/exclude.js";
+import { globToRegExp } from "../src/core/sibling-globs.js";
+import { handleMcpRequest } from "../src/mcp/server.js";
 
 /**
  * `exclude` patterns come from the project being hardened (`.blarc`,
@@ -37,5 +42,54 @@ describe("compileExcludeMatcher glob cost", () => {
     expect(compileExcludeMatcher(["./dist/"])?.("dist/a.js")).toBe(true);
     expect(compileExcludeMatcher([])).toBeUndefined();
     expect(compileExcludeMatcher(undefined)).toBeUndefined();
+  });
+
+  it("refuses a pattern that chains wildcards inside one segment", () => {
+    // `a*a*a*a*x` keeps four chained `[^/]*` fragments, which is the shape the
+    // star-run collapse above does not cover. Measured on a failing
+    // 200-character segment: 3 chained fragments ≈ 4 ms, 4 ≈ 190 ms, 5 ≈ 8.9 s,
+    // and the matcher runs the pattern against every discovered path. Refusing
+    // the pattern is cheaper than hanging the scan.
+    expect(() => compileExcludeMatcher(["a*a*a*a*x"])).toThrow(/glob pattern too complex/);
+    expect(() => globToRegExp("a*a*a*a*x")).toThrow(/glob pattern too complex/);
+  });
+
+  it("keeps the widest common pattern and treats a separator as a segment boundary", () => {
+    expect(compileExcludeMatcher(["a*a*a*x"])?.("aaax")).toBe(true);
+    expect(compileExcludeMatcher(["a*a*a*x"])?.("aaaa")).toBe(false);
+    expect(compileExcludeMatcher(["x*x*/y*y*"])?.("xx/yy")).toBe(true);
+    // `?` is one character wide and cannot chain into a backtracking loop.
+    expect(compileExcludeMatcher(["a?a?a?a?a?x"])?.("a1a2a3a4a5x")).toBe(true);
+  });
+
+  it("keeps trailing double-star, globstars, collapsed runs and Windows separators working", () => {
+    expect(compileExcludeMatcher(["dist/**"])?.("dist/a/b/c.js")).toBe(true);
+    expect(compileExcludeMatcher(["a/**/b"])?.("a/x/y/b")).toBe(true);
+    expect(compileExcludeMatcher(["a**b**c"])?.("aXXbYYc")).toBe(true);
+    expect(compileExcludeMatcher(["a?*b?*c?*d"])?.("a1Xb2Yc3Zd")).toBe(true);
+    expect(compileExcludeMatcher(["a*b\\c*d*e*f"])?.("aXb/cYdZeWf")).toBe(true);
+    expect(() => compileExcludeMatcher(["a*b\\c*d*e*f*g"])).toThrow(/glob pattern too complex/);
+    expect(() => compileExcludeMatcher(["a?*b?*c?*d?*e"])).toThrow(/glob pattern too complex/);
+  });
+
+  it("reports an over-complex exclude as an MCP tool error without taking down the server", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "bla-glob-cap-"));
+    try {
+      for (const name of ["bla_discover", "bla_harden", "bla_lint"]) {
+        const res = await handleMcpRequest({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name, arguments: { directory: dir, exclude: ["a*a*a*a*x"] } },
+        });
+        const result = res?.result as { isError?: boolean; structuredContent?: { error?: string } };
+        expect(result.isError, name).toBe(true);
+        expect(result.structuredContent?.error, name).toMatch(/glob pattern too complex/);
+      }
+      const alive = await handleMcpRequest({ jsonrpc: "2.0", id: 2, method: "tools/list" });
+      expect(alive?.error).toBeUndefined();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

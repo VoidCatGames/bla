@@ -185,7 +185,12 @@ function selfSealTransformOption(
     if (typeof rel !== "string" || rel.length === 0) continue;
     const abs = isAbsolute(rel) ? rel : join(base, rel);
     try {
-      if (!lstatUnlinkedPath(abs)?.isFile()) continue;
+      const state = lstatUnlinkedPath(abs);
+      if (!state?.isFile()) continue;
+      // Mirror the ceiling every other entangled format uses: never read a
+      // caller-named sibling whole when it exceeds what the verifier would
+      // accept back.
+      if (state.size > MAX_SIDECAR_ENTRY_BYTES) continue;
       expectedSiblingSha256[rel] = createHash("sha256")
         .update(readFileSync(abs))
         .digest("hex");
@@ -1100,6 +1105,22 @@ function protectTargetInner(
     const panelSafe = applyPanelDeriveRewrite(raw, seed, intensity, options, absInput);
     const browserBundle = (options.selfSeal === true || options.sidecarEntangle === true) &&
       classifyBrowserBundles([{ path: absInput, relativePath: basename(absInput) }], dirname(absInput)).has(absInput);
+    if (browserBundle) {
+      // A Node integrity binding cannot run in a browser page, so dropping it is
+      // correct — but the run must say so. The project-level path already reports
+      // this as `integrityBindingSkipped`; silently succeeding here leaves the
+      // operator believing a requested control shipped.
+      if (options.selfSeal === true) {
+        protectionWarnings.push(
+          "self-seal binding was requested but the artifact is classified as a browser bundle; no Node integrity binding was applied.",
+        );
+      }
+      if (options.sidecarEntangle === true) {
+        protectionWarnings.push(
+          "sidecar-entangle binding was requested but the artifact is classified as a browser bundle; no binding was applied.",
+        );
+      }
+    }
     const selfSealOpt = browserBundle ? undefined : selfSealTransformOption(options, absOutput);
     // Refine JS carrier against nearest package.json ("type": "module") BEFORE
     // running the AST shield so `.js` files inside ESM packages without static
@@ -1379,7 +1400,12 @@ function protectTargetInner(
         }
         const abs = isAbsolute(rel) ? rel : join(dirname(absOutput), rel);
         try {
-          if (!lstatUnlinkedPath(abs)?.isFile()) continue;
+          const state = lstatUnlinkedPath(abs);
+          if (!state?.isFile()) continue;
+          if (state.size > MAX_SIDECAR_ENTRY_BYTES) {
+            sidecarEntangleSkipped.add(rel);
+            continue;
+          }
           sidecars.push({ pathLabel: rel, bytes: readFileSync(abs) });
         } catch {
           /* skip unreadable */

@@ -36,7 +36,8 @@ export type PlaintextSecretFindingId =
   | "plaintext-b64-or-hex"
   | "plaintext-derive-keyname"
   | "plaintext-scan-truncated"
-  | "plaintext-walk-truncated";
+  | "plaintext-walk-truncated"
+  | "plaintext-input-oversized";
 
 export type PlaintextSecretSeverity = "warning" | "error";
 
@@ -81,6 +82,12 @@ const SKIP_DIR_NAMES = new Set([
 const MAX_WALK_DEPTH = 6;
 const MAX_FILES = 48;
 const MAX_SCAN_CHARS = 800_000;
+/**
+ * Bytes admitted for a single lint target. The character window bounds what the
+ * scanner inspects, not what the process allocates, so a file past this ceiling
+ * is refused before the read and reported instead of materialised whole.
+ */
+export const MAX_PLAINTEXT_INPUT_BYTES = 8 * 1024 * 1024;
 /**
  * How deep `${ ... }` may nest before the tolerant scanner stops descending.
  * The Babel path is iterative because bundled code nests far deeper than the JS
@@ -234,6 +241,12 @@ export interface ExtractedLiteral {
   readonly line?: number;
   /** Set when the value is a run inside a regular-expression literal. */
   readonly inRegex?: true;
+  /**
+   * Verbatim source slice the tolerant scanner read, before escape cooking. The
+   * "literal is no longer in the source" suppression compares this, because a
+   * cooked value (`\u0046LAG{…}` -> `FLAG{…}`) never appears verbatim.
+   */
+  readonly raw?: string;
 }
 
 interface LiteralExtraction {
@@ -246,16 +259,219 @@ interface LiteralExtraction {
   readonly exact: boolean;
 }
 
-/** Undo the handful of escapes the hand scanner can meet; mirrors the legacy behaviour. */
+/** The single-character escapes the hand scanner carried before escape cooking. */
+const SIMPLE_ESCAPES: Readonly<Record<string, string | undefined>> = {
+  n: "\n",
+  r: "\r",
+  t: "\t",
+  b: "\b",
+  f: "\f",
+  v: "\v",
+  "'": "'",
+  '"': '"',
+  "`": "`",
+  "\\": "\\",
+};
+
+/**
+ * Undo the escapes the hand scanner can meet, in one pass so an escaped
+ * backslash cannot be re-cooked by a later rule. `\uXXXX`, `\u{…}`, `\xNN`,
+ * octal escapes and line continuations produce the characters JavaScript
+ * produces; an unknown escape stays verbatim.
+ */
 function unescapeCommon(inner: string): string {
-  return inner
-    .replace(/\\n/g, "\n")
-    .replace(/\\r/g, "\r")
-    .replace(/\\t/g, "\t")
-    .replace(/\\'/g, "'")
-    .replace(/\\"/g, '"')
-    .replace(/\\`/g, "`")
-    .replace(/\\\\/g, "\\");
+  let out = "";
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i]!;
+    if (ch !== "\\") {
+      out += ch;
+      continue;
+    }
+    const next = inner[i + 1];
+    if (next === undefined) {
+      out += ch;
+      break;
+    }
+    if (next === "\n" || next === "\r" || next === "\u2028" || next === "\u2029") {
+      // Line continuation: a backslash-newline pair inside a literal cooks to "".
+      i += next === "\r" && inner[i + 2] === "\n" ? 2 : 1;
+      continue;
+    }
+    const simple = SIMPLE_ESCAPES[next];
+    if (simple !== undefined) {
+      out += simple;
+      i += 1;
+      continue;
+    }
+    if (next === "x" || next === "u") {
+      if (next === "u" && inner[i + 2] === "{") {
+        const close = inner.indexOf("}", i + 3);
+        const body = close < 0 ? "" : inner.slice(i + 3, close);
+        const cp = /^[0-9a-fA-F]{1,6}$/.test(body) ? parseInt(body, 16) : NaN;
+        if (Number.isFinite(cp) && cp <= 0x10ffff) {
+          out += String.fromCodePoint(cp);
+          i = close;
+          continue;
+        }
+      } else {
+        const len = next === "x" ? 2 : 4;
+        const hex = inner.slice(i + 2, i + 2 + len);
+        if (hex.length === len && /^[0-9a-fA-F]+$/.test(hex)) {
+          out += String.fromCharCode(parseInt(hex, 16));
+          i += 1 + len;
+          continue;
+        }
+      }
+      out += ch + next;
+      i += 1;
+      continue;
+    }
+    if (next >= "0" && next <= "7") {
+      // LegacyOctalEscapeSequence takes three digits only when the first is
+      // 0-3; with 4-7 it stops at two (`"\400"` is `"\40" + "0"`, not `"\0"`).
+      const maxDigits = next <= "3" ? 3 : 2;
+      let oct = next;
+      while (oct.length < maxDigits) {
+        const digit = inner[i + 1 + oct.length];
+        if (digit === undefined || digit < "0" || digit > "7") break;
+        oct += digit;
+      }
+      out += String.fromCharCode(parseInt(oct, 8));
+      i += oct.length;
+      continue;
+    }
+    out += ch + next;
+    i += 1;
+  }
+  return out;
+}
+
+/**
+ * Generated bundles concatenate thousands of string chunks; cap one joined
+ * literal well past any secret `bla_encrypt_strings` encodes (4,096 chars) and
+ * keep the collector iterative so a left-leaning chain cannot overflow the stack.
+ */
+const MAX_CONCAT_CHARS = 8192;
+const MAX_CONCAT_OPERANDS = 2048;
+
+interface ConcatBounds {
+  readonly chars: number;
+  readonly operands: number;
+}
+
+function literalOperandText(node: Record<string, unknown>): string | null {
+  if (node.type === "StringLiteral" && typeof node.value === "string") return node.value;
+  if (node.type === "TemplateElement") {
+    const cooked = (node.value as { cooked?: unknown } | undefined)?.cooked;
+    return typeof cooked === "string" ? cooked : null;
+  }
+  if (
+    node.type === "TemplateLiteral" &&
+    Array.isArray(node.expressions) &&
+    node.expressions.length === 0 &&
+    Array.isArray(node.quasis)
+  ) {
+    let text = "";
+    for (const quasi of node.quasis) {
+      const cooked = (quasi as { value?: { cooked?: unknown } } | null)?.value?.cooked;
+      if (typeof cooked !== "string") return null;
+      text += cooked;
+    }
+    return text;
+  }
+  return null;
+}
+
+/**
+ * Size of a literal-only `+` subtree, or null when an operand is an expression
+ * or the subtree exceeds the join budget. Memoized bottom-up so each `+` node
+ * in the file is measured once, even inside a mixed expression chain.
+ */
+function concatSubtreeBounds(
+  root: Record<string, unknown>,
+  memo: Map<object, ConcatBounds | null>,
+): ConcatBounds | null {
+  const local = new Map<object, ConcatBounds | null>();
+  const read = (child: unknown): ConcatBounds | null | undefined => {
+    if (typeof child !== "object" || child === null) return null;
+    return local.has(child) ? local.get(child) : memo.get(child) ?? null;
+  };
+  const frames: Array<{ node: Record<string, unknown>; expanded: boolean }> = [
+    { node: root, expanded: false },
+  ];
+  while (frames.length > 0) {
+    const frame = frames.pop()!;
+    const current = frame.node;
+    if (memo.has(current)) {
+      local.set(current, memo.get(current)!);
+      continue;
+    }
+    const text = literalOperandText(current);
+    if (text !== null) {
+      local.set(current, { chars: text.length, operands: 1 });
+      continue;
+    }
+    if (current.type !== "BinaryExpression" || current.operator !== "+") {
+      local.set(current, null);
+      continue;
+    }
+    if (!frame.expanded) {
+      frames.push({ node: current, expanded: true });
+      if (typeof current.right === "object" && current.right !== null) {
+        frames.push({ node: current.right as Record<string, unknown>, expanded: false });
+      }
+      if (typeof current.left === "object" && current.left !== null) {
+        frames.push({ node: current.left as Record<string, unknown>, expanded: false });
+      }
+      continue;
+    }
+    const left = read(current.left);
+    const right = read(current.right);
+    const chars = (left?.chars ?? 0) + (right?.chars ?? 0);
+    const operands = (left?.operands ?? 0) + (right?.operands ?? 0);
+    const bounds =
+      left != null && right != null && chars <= MAX_CONCAT_CHARS && operands <= MAX_CONCAT_OPERANDS
+        ? { chars, operands }
+        : null;
+    local.set(current, bounds);
+    memo.set(current, bounds);
+  }
+  return local.get(root) ?? memo.get(root) ?? null;
+}
+
+/**
+ * The value `"FLAG" + "{" + …` actually carries at runtime. Returns null unless
+ * every operand of the `+` chain is a literal within the join budget, so an
+ * expression operand cannot invent a joined value that the shipped file does
+ * not contain. Consumed `+` nodes are recorded in `joinedNodes` so the outer
+ * walk joins each literal-only subtree only at its highest `+` node (O(N) over
+ * the file, not O(N^2) over every suffix of a left-leaning chain).
+ */
+function joinLiteralConcatenation(
+  node: Record<string, unknown>,
+  memo: Map<object, ConcatBounds | null>,
+  joinedNodes: Set<object>,
+): string | null {
+  if (concatSubtreeBounds(node, memo) === null) return null;
+  const parts: string[] = [];
+  const pending: unknown[] = [node];
+  while (pending.length > 0) {
+    const current = pending.pop();
+    if (typeof current !== "object" || current === null) return null;
+    const rec = current as Record<string, unknown>;
+    const text = literalOperandText(rec);
+    if (text !== null) {
+      parts.push(text);
+      continue;
+    }
+    if (rec.type === "BinaryExpression" && rec.operator === "+") {
+      joinedNodes.add(rec);
+      pending.push(rec.right, rec.left);
+      continue;
+    }
+    return null;
+  }
+  return parts.length < 2 ? null : parts.join("");
 }
 
 const AST_PARSE_ATTEMPTS: ReadonlyArray<ReadonlyArray<"typescript" | "jsx">> = [
@@ -303,6 +519,8 @@ function extractLiteralsFromJsAst(source: string): ExtractedLiteral[] | null {
     });
   };
   // Iterative walk: bundled code nests far deeper than the JS stack allows.
+  const concatMemo = new Map<object, ConcatBounds | null>();
+  const joinedConcatNodes = new Set<object>();
   const stack: unknown[] = [program];
   while (stack.length > 0) {
     const node = stack.pop();
@@ -316,6 +534,13 @@ function extractLiteralsFromJsAst(source: string): ExtractedLiteral[] | null {
       case "StringLiteral":
         push(rec.value, rec);
         break;
+      case "BinaryExpression": {
+        if (rec.operator === "+" && !joinedConcatNodes.has(rec)) {
+          const joined = joinLiteralConcatenation(rec, concatMemo, joinedConcatNodes);
+          if (joined !== null) push(joined, rec);
+        }
+        break;
+      }
       case "DirectiveLiteral":
         // Babel keeps a directive's text raw; cook it like the scanner would.
         if (typeof rec.value === "string") push(unescapeCommon(rec.value), rec);
@@ -410,11 +635,17 @@ function scanStringLiterals(
         while (j < n) {
           const d = source[j]!;
           if (d === "\\") {
-            j += 2;
+            if (source[j + 1] === "\r" && source[j + 2] === "\n") {
+              line += 1;
+              j += 3;
+            } else {
+              if (source[j + 1] === "\n" || source[j + 1] === "\r") line += 1;
+              j += 2;
+            }
             continue;
           }
           // An unescaped newline means this quote was prose (don't), not a string.
-          if (d === "\n") break;
+          if (d === "\n" || d === "\r") break;
           if (d === c) {
             closed = true;
             break;
@@ -422,7 +653,8 @@ function scanStringLiterals(
           j += 1;
         }
         if (closed) {
-          out.push({ value: unescapeCommon(source.slice(i + 1, j)), line: startLine });
+          const inner = source.slice(i + 1, j);
+          out.push({ value: unescapeCommon(inner), raw: inner, line: startLine });
           i = j + 1;
           lastSignificant = c;
           tail = "";
@@ -494,7 +726,7 @@ function scanStringLiterals(
     let chunk = "";
     let chunkLine = line;
     const flush = (): void => {
-      if (chunk.length > 0) out.push({ value: unescapeCommon(chunk), line: chunkLine });
+      if (chunk.length > 0) out.push({ value: unescapeCommon(chunk), raw: chunk, line: chunkLine });
       chunk = "";
     };
     while (i < n) {
@@ -564,6 +796,7 @@ function extractLiteralsFromHtml(source: string): ExtractedLiteral[] {
     for (const lit of scriptLiterals) {
       out.push({
         value: lit.value,
+        ...(lit.raw !== undefined ? { raw: lit.raw } : {}),
         ...(lit.line !== undefined ? { line: bodyLine + lit.line - 1 } : {}),
       });
     }
@@ -571,7 +804,7 @@ function extractLiteralsFromHtml(source: string): ExtractedLiteral[] {
   markup += source.slice(cursor);
   for (const match of markup.matchAll(HTML_ATTRIBUTE_VALUE_RE)) {
     const value = match[1] ?? match[2] ?? "";
-    out.push({ value, line: lineOfOffset(markup, match.index ?? 0) });
+    out.push({ value, raw: value, line: lineOfOffset(markup, match.index ?? 0) });
   }
   return out;
 }
@@ -617,23 +850,29 @@ function escapeForSourceSearch(literal: string): string {
 /**
  * True when a literal already lives inside the XOR encrypt-strings table
  * (opaque payload / index calls) — do not re-flag.
+ *
+ * `raw` is the verbatim source slice the tolerant scanner read. A cooked value
+ * (`\u0046LAG{…}` -> `FLAG{…}`) never appears verbatim, so suppression must
+ * compare the raw spelling too, or cooking an escape would hide the secret.
  */
-export function looksAlreadyEncrypted(source: string, literal: string): boolean {
+export function looksAlreadyEncrypted(source: string, literal: string, raw?: string): boolean {
+  const presentInSource =
+    source.includes(literal) ||
+    source.includes(escapeForSourceSearch(literal)) ||
+    (raw !== undefined && raw.length > 0 && source.includes(raw));
   if (source.includes("_blaS(") && source.includes("_blaT")) {
     // After encrypt, cleartext literal should be absent from source.
-    if (!source.includes(JSON.stringify(literal)) && !source.includes(`'${literal}'`) && !source.includes(`"${literal}"`)) {
+    if (
+      !presentInSource &&
+      !source.includes(JSON.stringify(literal)) &&
+      !source.includes(`'${literal}'`) &&
+      !source.includes(`"${literal}"`)
+    ) {
       return true;
     }
   }
   // Combinatorial AST leaves chunks but not the full literal as one piece ≥8.
-  // The literal was unescaped on extraction, so also accept its escaped
-  // spelling — otherwise a secret written with one escape sequence would be
-  // treated as "absent from source" and silently skipped.
-  if (
-    literal.length >= 8 &&
-    !source.includes(literal) &&
-    !source.includes(escapeForSourceSearch(literal))
-  ) {
+  if (literal.length >= 8 && !presentInSource) {
     return true;
   }
   return false;
@@ -706,6 +945,7 @@ function severityFor(id: PlaintextSecretFindingId): PlaintextSecretSeverity {
     case "plaintext-url-endpoint":
     case "plaintext-scan-truncated":
     case "plaintext-walk-truncated":
+    case "plaintext-input-oversized":
       return "warning";
     default:
       return "error";
@@ -744,10 +984,10 @@ export function lintPlaintextSecretsSource(
       literal: "",
     });
   }
-  for (const { value: lit, line, inRegex } of extraction.literals) {
+  for (const { value: lit, raw, line, inRegex } of extraction.literals) {
     // A parsed literal is verbatim cleartext in the file; the "no longer in the
     // source" suppression only makes sense for the tolerant scanner's guesses.
-    if (!extraction.exact && looksAlreadyEncrypted(truncated, lit)) continue;
+    if (!extraction.exact && looksAlreadyEncrypted(truncated, lit, raw)) continue;
     const id = classifySensitiveLiteral(lit);
     if (!id) continue;
     const key = `${id}:${lit}`;
@@ -793,11 +1033,49 @@ export function lintPlaintextSecretsSource(
   };
 }
 
+/**
+ * A file past the read ceiling was never inspected. The gate cannot clear it,
+ * so it says so rather than reading the whole file to scan an 800k window.
+ */
+function buildOversizedInputReport(file: string, bytes: number): PlaintextSecretReport {
+  return {
+    schema: PLAINTEXT_SECRET_SCHEMA,
+    path: file,
+    sha256Prefix: "",
+    findings: [
+      {
+        id: "plaintext-input-oversized",
+        severity: severityFor("plaintext-input-oversized"),
+        summary:
+          `Plaintext-secret lint did not inspect ${file}: it is ${bytes} bytes, past the ` +
+          `${MAX_PLAINTEXT_INPUT_BYTES}-byte read ceiling, so no literal was examined.`,
+        evidence: `${bytes} bytes > ${MAX_PLAINTEXT_INPUT_BYTES} bytes`,
+        literal: "",
+      },
+    ],
+    looksExposed: false,
+    shouldRefuseBankrupt: false,
+    oneLineAdvice:
+      `WARNING: plaintext-secret lint did not inspect this file (${bytes} bytes is past the ` +
+      `${MAX_PLAINTEXT_INPUT_BYTES}-byte read ceiling); scan it directly before treating the artifact as clean.`,
+  };
+}
+
 export function lintPlaintextSecretsFile(
   filePath: string,
   options: { readonly allowPlaintextString?: boolean } = {},
 ): PlaintextSecretReport {
   const abs = resolve(filePath);
+  const stats = statSync(abs, { throwIfNoEntry: false });
+  if (stats === undefined) {
+    throw new Error(`plaintext-secret target not found: ${abs}`);
+  }
+  if (!stats.isFile()) {
+    throw new Error(`plaintext-secret target is not a regular file: ${abs}`);
+  }
+  if (stats.size > MAX_PLAINTEXT_INPUT_BYTES) {
+    return buildOversizedInputReport(abs, stats.size);
+  }
   const source = readFileSync(abs, "utf8");
   return lintPlaintextSecretsSource(source, {
     path: abs,

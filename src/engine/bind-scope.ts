@@ -21,6 +21,10 @@ import { writeFileAtomicSync } from "./protector.js";
 
 export const BIND_SCOPE_SCHEMA = "bla-bind-scope/v1" as const;
 export const BIND_SCOPE_FILE_NAME = "bind-scope.json" as const;
+/** The contract is a small JSON document; anything larger is not one we should parse. */
+const MAX_BIND_SCOPE_BYTES = 1024 * 1024;
+/** The paired entry is source code, but the offline scan never needs more than this. */
+const MAX_BIND_SCOPE_ENTRY_BYTES = 8 * 1024 * 1024;
 /** Greppable runtime marker — lint looks for this exact token. */
 export const BIND_SCOPE_RUNTIME_MARKER = "BLA_BIND_SCOPE_CHECK" as const;
 
@@ -46,6 +50,8 @@ export type BindScopeRefuseReason =
   | "hidden-field"
   | "missing-runtime-check"
   | "schema-mismatch"
+  | "oversized-contract"
+  | "oversized-entry"
   | "parse-error";
 
 export interface BindScopeLintReport {
@@ -443,10 +449,33 @@ function adviceFor(reasons: readonly BindScopeRefuseReason[]): string {
   if (reasons.includes("missing-runtime-check")) {
     return "ERROR: bind-scope.json present but entry lacks BLA_BIND_SCOPE_CHECK — run bla_bind_scope.";
   }
+  if (reasons.includes("oversized-contract")) {
+    return `ERROR: bind-scope.json exceeds the ${MAX_BIND_SCOPE_BYTES}-byte limit; refusing to parse it.`;
+  }
+  if (reasons.includes("oversized-entry")) {
+    return `ERROR: bind-scope entry exceeds the ${MAX_BIND_SCOPE_ENTRY_BYTES}-byte limit; refusing to scan it.`;
+  }
   if (reasons.includes("empty-constraints")) {
     return "ERROR: bind-scope needs domains and/or validFrom/validUntil.";
   }
   return `ERROR: bind-scope refused (${reasons.join(", ")}).`;
+}
+
+/**
+ * Whether an entry actually runs the generated bind-scope check.
+ *
+ * The marker string alone is not evidence: a stray comment or a string literal
+ * containing {@link BIND_SCOPE_RUNTIME_MARKER} satisfied the substring test and
+ * the report then claimed a runtime check that never ran. The emitted snippet is
+ * a known shape (see {@link buildBindScopeRuntimeSnippet}), and
+ * `injectRuntimeIntoEntry` already recognises exactly that shape for
+ * replacement, so the lint requires the IIFE opener and its `})();` closer.
+ */
+function entryRunsBindScopeCheck(source: string): boolean {
+  const opener = "(function " + BIND_SCOPE_RUNTIME_MARKER + "(){";
+  const start = source.indexOf(opener);
+  if (start < 0) return false;
+  return source.indexOf("})();", start + opener.length) >= 0;
 }
 
 export function lintBindScopeFile(
@@ -454,6 +483,19 @@ export function lintBindScopeFile(
   entryPath?: string,
 ): BindScopeLintReport {
   const abs = resolve(contractPath);
+  const contractStats = statSync(abs, { throwIfNoEntry: false });
+  if (contractStats !== undefined && contractStats.size > MAX_BIND_SCOPE_BYTES) {
+    return {
+      schema: BIND_SCOPE_SCHEMA,
+      path: abs,
+      ok: false,
+      shouldRefuseBankrupt: true,
+      reasons: ["oversized-contract"],
+      runtimeCheckPresent: false,
+      oneLineAdvice: adviceFor(["oversized-contract"]),
+      honestyNote: HONESTY,
+    };
+  }
   let raw: unknown;
   try {
     raw = JSON.parse(readFileSync(abs, "utf8"));
@@ -473,10 +515,15 @@ export function lintBindScopeFile(
   let runtimeCheckPresent = false;
   const reasons = [...validated.reasons];
   if (entryPath && existsSync(entryPath)) {
-    const src = readFileSync(entryPath, "utf8");
-    runtimeCheckPresent = src.includes(BIND_SCOPE_RUNTIME_MARKER);
-    if (!runtimeCheckPresent) {
-      reasons.push("missing-runtime-check");
+    const entryStats = statSync(entryPath, { throwIfNoEntry: false });
+    if (entryStats !== undefined && entryStats.size > MAX_BIND_SCOPE_ENTRY_BYTES) {
+      reasons.push("oversized-entry");
+    } else {
+      const src = readFileSync(entryPath, "utf8");
+      runtimeCheckPresent = entryRunsBindScopeCheck(src);
+      if (!runtimeCheckPresent) {
+        reasons.push("missing-runtime-check");
+      }
     }
   } else if (validated.ok) {
     // Contract alone without an entry to check → still require caller to supply entry.
@@ -645,18 +692,18 @@ export function applyBindScope(
     writeFileAtomicSync(entryOut, rewritten, "utf8");
   }
 
+  const runtimeCheckInRewrite = entryRunsBindScopeCheck(rewritten);
+
   // Dry-run synthesizes lint against the in-memory rewrite (no disk read).
   const finalLint: BindScopeLintReport = options.dryRun
     ? {
         schema: BIND_SCOPE_SCHEMA,
         path: contractPath,
-        ok: rewritten.includes(BIND_SCOPE_RUNTIME_MARKER),
-        shouldRefuseBankrupt: !rewritten.includes(BIND_SCOPE_RUNTIME_MARKER),
-        reasons: rewritten.includes(BIND_SCOPE_RUNTIME_MARKER)
-          ? []
-          : ["missing-runtime-check"],
+        ok: runtimeCheckInRewrite,
+        shouldRefuseBankrupt: !runtimeCheckInRewrite,
+        reasons: runtimeCheckInRewrite ? [] : ["missing-runtime-check"],
         contract: validated.contract,
-        runtimeCheckPresent: rewritten.includes(BIND_SCOPE_RUNTIME_MARKER),
+        runtimeCheckPresent: runtimeCheckInRewrite,
         oneLineAdvice: "Dry-run: bind-scope would write public contract + runtime check.",
         honestyNote: HONESTY,
       }
@@ -669,7 +716,7 @@ export function applyBindScope(
     contractPath,
     entryPath: entryOut,
     written: !options.dryRun,
-    runtimeInjected: rewritten.includes(BIND_SCOPE_RUNTIME_MARKER),
+    runtimeInjected: runtimeCheckInRewrite,
     lint: finalLint,
     honestyNote: HONESTY,
   };

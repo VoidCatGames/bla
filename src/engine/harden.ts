@@ -50,7 +50,7 @@ import {
 import {
   formatSupportsLaneIndependenceLint,
   laneIndependenceRefuseMessage,
-  lintLaneIndependence,
+  lintLaneIndependenceFile,
   type LaneIndependenceReport,
 } from "./lane-independence-lint.js";
 import {
@@ -779,7 +779,19 @@ function collectRootArtifacts(
       // every TypeScript consumer of the package.
       if (isTypeScriptDeclarationPath(name)) return false;
       if (!lstatUnlinkedPath(full)?.isFile()) return false;
-      const format = detectArtifactFormat(full);
+      let format: ArtifactFormat;
+      try {
+        format = detectArtifactFormat(full);
+      } catch (error) {
+        // Format detection opens the file; walkBounded does not catch accept
+        // errors. Name the unreadable artifact alongside directory read errors
+        // instead of aborting the inventory or silently dropping the file.
+        const code = (error as NodeJS.ErrnoException).code;
+        readErrors.push(
+          `${full.split(sep).join("/")}: ${code ?? (error as Error).message}`,
+        );
+        return false;
+      }
       if (!isProtectableFormat(format)) return false;
       // Skip already-shielded outputs to avoid re-hardening loops.
       if (/\.shielded(\.|$)/i.test(name)) return false;
@@ -1526,6 +1538,7 @@ export function hardenProject(
   const buildDirNames: readonly string[] = parentRoot === absDir
     ? [...BLA_BUILD_OUTPUT_DIR_NAMES, basename(absDir)]
     : BLA_BUILD_OUTPUT_DIR_NAMES;
+  const rootIsBuildOutput = hardenRootIsBuildOutput(absDir, parentRoot);
   const buildPaths = [...BLA_BUILD_OUTPUT_DIR_NAMES.map((name) => join(absDir, name)),
     ...(configuredRoot === undefined ? [] : [configuredRoot])];
   for (const buildPath of buildPaths) lstatUnlinkedPath(buildPath);
@@ -1544,12 +1557,41 @@ export function hardenProject(
   const executeApply = (): HardenProjectReport =>
     executeHardenApply({
       absDir, stateDirectory, stagingRoot, rawOptions, projectConfig, configuredRoot, buildDirNames, buildRoots,
+      rootIsBuildOutput,
     });
   return dryRun
     ? executeApply()
     : withApplyTransaction(stateDirectory, executeApply, {
         clearStaleLock: rawOptions.clearStaleLock === true,
       });
+}
+
+const PARENT_PROJECT_MANIFEST_NAMES: readonly string[] = [
+  "package.json",
+  "pyproject.toml",
+  "setup.py",
+  "setup.cfg",
+  "Cargo.toml",
+  "go.mod",
+  "CMakeLists.txt",
+  "Makefile",
+  ".blarc",
+  "bla.config.json",
+];
+
+/**
+ * Whether the harden root is itself a build-output directory the caller pointed
+ * at (`bla harden dist`). The directory name alone is not evidence: a project
+ * folder can be called `dist` too, and `apply` must not replace that project's
+ * sources. A build directory is produced by the project above it, so require the
+ * parent to be that project — a project manifest (Node, Python, Rust, Go, C/C++,
+ * or BLA config), or a configured build root naming this directory.
+ */
+function hardenRootIsBuildOutput(absDir: string, parentConfiguredRoot: string | undefined): boolean {
+  if (!(BLA_BUILD_OUTPUT_DIR_NAMES as readonly string[]).includes(basename(absDir))) return false;
+  if (parentConfiguredRoot === absDir) return true;
+  const parentDir = dirname(absDir);
+  return PARENT_PROJECT_MANIFEST_NAMES.some((name) => existsSync(join(parentDir, name)));
 }
 
 function executeHardenApply(params: {
@@ -1561,8 +1603,9 @@ function executeHardenApply(params: {
   readonly configuredRoot: string | undefined;
   readonly buildDirNames: readonly string[];
   readonly buildRoots: readonly string[];
+  readonly rootIsBuildOutput: boolean;
 }): HardenProjectReport {
-  const { absDir, stateDirectory, stagingRoot, rawOptions, projectConfig, configuredRoot, buildDirNames, buildRoots } = params;
+  const { absDir, stateDirectory, stagingRoot, rawOptions, projectConfig, configuredRoot, buildDirNames, buildRoots, rootIsBuildOutput } = params;
   const dryRun = rawOptions.dryRun === true;
   const relOfProject = (path: string): string => relative(absDir, path).split(sep).join("/");
   const coreOptions: HardenProjectOptions = { ...rawOptions, outputDirectory: stagingRoot };
@@ -1599,7 +1642,7 @@ function executeHardenApply(params: {
     });
     const outside = promotable.artifacts
       .map((a) => a.relativePath.split(sep).join("/"))
-      .filter((rel) => !isInsideBuildOutput(rel, absDir, buildDirNames, buildRoots));
+      .filter((rel) => !isInsideBuildOutput(rel, buildDirNames, { buildRoots, rootIsBuildOutput }));
     const incomplete = "Apply requires a complete discovery. Raise maxArtifacts or harden a narrower build directory.";
     const unreadable = "Apply could not read the full build tree. Resolve the discovery read errors and try again.";
     if (!dryRun && (promotable.truncated || promotable.readErrors.length > 0)) {
@@ -1726,6 +1769,7 @@ function executeHardenApply(params: {
       runId: report.runId,
       buildDirNames,
       buildRoots,
+      rootIsBuildOutput,
       candidates: collectApplyCandidates({
         projectDirectory: absDir,
         outputRoot: report.outputDirectory,
@@ -1918,8 +1962,13 @@ function withNextSteps(
   } else if (report.overallSuccess) {
     const configured = configuredBuildRoot(absDir, loadProjectConfigFor(absDir));
     const buildRoots = configured ? [relative(absDir, configured).split(sep).join("/")] : [];
+    const parentConfiguredRoot = configuredBuildRoot(dirname(absDir), loadProjectConfigFor(dirname(absDir)));
+    const rootIsBuildOutput = hardenRootIsBuildOutput(absDir, parentConfiguredRoot);
     const allInBuildOutput = report.artifacts.every((a) =>
-      isInsideBuildOutput(a.relativePath.split(sep).join("/"), absDir, BLA_BUILD_OUTPUT_DIR_NAMES, buildRoots),
+      isInsideBuildOutput(a.relativePath.split(sep).join("/"), BLA_BUILD_OUTPUT_DIR_NAMES, {
+        buildRoots,
+        rootIsBuildOutput,
+      }),
     );
     steps.push(
       `Not shipped yet: ${report.outputDirectory} is a partial mirror holding only the ${report.hardenedCount} hardened file(s). The build output is unchanged and still unprotected, and the mirror cannot run on its own (untouched assets are not copied into it).`,
@@ -1960,6 +2009,26 @@ function withNextSteps(
         (encodes
           ? "The shield splits string and template text of 3 to 256 characters, and a secret-looking value of up to 4,096 characters wherever it is written (string, template, object key, regular expression). It cannot reach HTML attributes, tagged templates, class member names, the keys and `as const` values of a TypeScript source, or anything longer: move the value into a plain string literal (or off the client) and rebuild."
           : `Intensity ${report.intensity} does not encode string literals: harden at maximum or bankrupt, or mask them first with bla_encrypt_strings.`),
+    );
+  }
+  const unscannedSurvivors = report.artifacts.filter(
+    (a) => a.success && a.plaintextSurvivorScan !== undefined,
+  );
+  if (unscannedSurvivors.length > 0) {
+    const reasons = [...new Set(unscannedSurvivors.map((a) => String(a.plaintextSurvivorScan)))];
+    steps.push(
+      `The plaintext-survivor scan did not run for ${unscannedSurvivors.length} artifact(s) — ${unscannedSurvivors
+        .slice(0, 3)
+        .map((a) => a.relativePath)
+        .join(", ")}${unscannedSurvivors.length > 3 ? ", …" : ""} (${reasons.join("; ")}), so this run says nothing about whether readable secrets survive in them. Split or lower those inputs and harden again, or read the output by hand; do not treat it as a clean secret scan.`,
+    );
+  }
+  if ((report.discoveryReadErrors?.length ?? 0) > 0) {
+    const unreadable = report.discoveryReadErrors ?? [];
+    steps.push(
+      `Discovery could not read ${unreadable.length} path(s) (${unreadable
+        .slice(0, 3)
+        .join("; ")}${unreadable.length > 3 ? "; …" : ""}), so the inventory may be incomplete and anything under them ships unprotected. Resolve the read errors and re-run harden before treating the tree as covered.`,
     );
   }
   if (report.integrityBindingSkipped !== undefined && report.integrityBindingSkipped.length > 0) {
@@ -2289,7 +2358,7 @@ function hardenProjectCore(
     for (const artifact of discovered) {
       if (!formatSupportsLaneIndependenceLint(artifact.format)) continue;
       try {
-        const laneReport = lintLaneIndependence(readFileSync(artifact.path, "utf8"));
+        const laneReport = lintLaneIndependenceFile(artifact.path);
         if (laneReport.looksLaneIndependent) {
           blockingLanes.push({
             path: artifact.path,
@@ -2485,7 +2554,7 @@ function hardenProjectCore(
         const unwovenAreBuildOutput =
           unwovenSourceFiles.length > 0 &&
           unwovenSourceFiles.every((rel) =>
-            isInsideBuildOutput(rel.split(sep).join("/"), absDir, BLA_BUILD_OUTPUT_DIR_NAMES),
+            isInsideBuildOutput(rel.split(sep).join("/"), BLA_BUILD_OUTPUT_DIR_NAMES),
           );
         const weaveVerified =
           weaveVerify.files.length > 0 &&

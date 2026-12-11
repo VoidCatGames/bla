@@ -90,6 +90,12 @@ export interface HardenApplyReport {
   readonly removed?: readonly string[];
   /** Files `restore` left alone because they changed after the promotion. */
   readonly skippedModified?: readonly string[];
+  /**
+   * `harden --restore --dry-run`: files the preview could not inspect (not a
+   * regular file, or unreadable). The real restore fails on these, so they are
+   * never folded into `skippedModified` or left out of the report.
+   */
+  readonly unreadable?: readonly string[];
   /** Hardened files that are source code, not build output (refusal detail). */
   readonly sourceFiles?: readonly string[];
   /** Where the originals are kept (outside the project). */
@@ -515,15 +521,23 @@ export const BLA_BUILD_OUTPUT_DIR_NAMES = Object.freeze([
 /** True when `relativePath` (POSIX, project-relative) lies in a build-output directory. */
 export function isInsideBuildOutput(
   relativePath: string,
-  projectDirectory: string,
   buildDirNames: readonly string[],
-  buildRoots: readonly string[] = [],
+  options: {
+    readonly buildRoots?: readonly string[];
+    /**
+     * The harden root is itself the build output (`bla harden dist`). The caller
+     * decides this from where the root sits in its project; the directory name
+     * alone is not evidence, because a project folder can carry that name too and
+     * `apply` must never replace that project's sources.
+     */
+    readonly rootIsBuildOutput?: boolean;
+  } = {},
 ): boolean {
   if (!validRelativePath(relativePath)) return false;
   const [topLevel, ...rest] = relativePath.split("/");
   return (rest.length > 0 && buildDirNames.includes(topLevel!)) ||
-    buildDirNames.includes(resolve(projectDirectory).split(sep).pop() ?? "") ||
-    buildRoots.some((root) => relativePath.startsWith(`${root}/`));
+    options.rootIsBuildOutput === true ||
+    (options.buildRoots ?? []).some((root) => relativePath.startsWith(`${root}/`));
 }
 
 /**
@@ -563,6 +577,8 @@ export function applyHardenedOutputs(params: {
   readonly candidates: readonly HardenApplyCandidate[];
   readonly buildDirNames: readonly string[];
   readonly buildRoots?: readonly string[];
+  /** The harden root is the build output itself; see {@link isInsideBuildOutput}. */
+  readonly rootIsBuildOutput?: boolean;
   readonly clearStaleLock?: boolean;
 }, transactionAlreadyHeld = false): HardenApplyReport {
   if (!transactionAlreadyHeld) {
@@ -588,7 +604,10 @@ export function applyHardenedOutputs(params: {
     .map((c) => relOf(c.destinationPath))
     .filter(
       (rel) =>
-        !isInsideBuildOutput(rel, projectRoot, params.buildDirNames, params.buildRoots) ||
+        !isInsideBuildOutput(rel, params.buildDirNames, {
+          buildRoots: params.buildRoots,
+          rootIsBuildOutput: params.rootIsBuildOutput === true,
+        }) ||
         isDeclaredLauncherPath(rel, projectRoot, declaredEntries),
     );
   if (sourceFiles.length > 0) {

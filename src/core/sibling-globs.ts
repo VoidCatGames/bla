@@ -4,6 +4,16 @@ import { walkBounded } from "./walk.js";
 const restrictedDirectories = new Set(["node_modules", ".git"]);
 
 /**
+ * Wildcard fragments allowed inside one path segment. Each one compiles to a
+ * quantifier that can absorb the same characters as the next, so a chain of
+ * them backtracks exponentially on a segment that fails to match. Measured on a
+ * failing 200-character segment: 3 chained fragments ≈ 4 ms, 4 ≈ 190 ms, and
+ * 5 ≈ 8.9 s — and the exclude matcher runs the pattern against every discovered
+ * path. Three still compiles the shapes people write (`*-*-*.min.js`).
+ */
+const MAX_GLOB_WILDCARDS_PER_SEGMENT = 3;
+
+/**
  * Compiles a forward-slash glob (`*`, `?`, double-star) anchored to a root
  * directory into an anchored regular expression over POSIX-style relative
  * paths.
@@ -12,9 +22,22 @@ const restrictedDirectories = new Set(["node_modules", ".git"]);
  * - double-star matches across directory separators
  * - `*` matches within one segment
  * - `?` matches a single non-separator character
+ *
+ * Throws when one segment chains more than
+ * {@link MAX_GLOB_WILDCARDS_PER_SEGMENT} wildcards: such a pattern is a
+ * backtracking hazard rather than a usable glob.
  */
 export function globToRegExp(pattern: string): RegExp {
   let out = "";
+  let chainedWildcards = 0;
+  const countWildcard = (): void => {
+    chainedWildcards += 1;
+    if (chainedWildcards > MAX_GLOB_WILDCARDS_PER_SEGMENT) {
+      throw new Error(
+        `glob pattern too complex: "${pattern}" chains more than ${MAX_GLOB_WILDCARDS_PER_SEGMENT} wildcards in one path segment; such a pattern backtracks exponentially instead of matching`,
+      );
+    }
+  };
   for (let i = 0; i < pattern.length; i += 1) {
     const ch = pattern[i]!;
     if (ch === "*") {
@@ -27,13 +50,16 @@ export function globToRegExp(pattern: string): RegExp {
         if (pattern[end] === "/") {
           out += "(?:.*/)?";
           i = end;
+          chainedWildcards = 0;
         } else {
           out += ".*";
           i = end - 1;
+          countWildcard();
         }
       } else {
         out += "[^/]*";
         i = end - 1;
+        countWildcard();
       }
       continue;
     }
@@ -41,6 +67,9 @@ export function globToRegExp(pattern: string): RegExp {
       out += "[^/]";
       continue;
     }
+    // A separator ends the chain: the next wildcard cannot absorb this one's
+    // characters, so it cannot multiply the backtracking paths.
+    if (ch === "/") chainedWildcards = 0;
     if ("\\^$.|+()[]{}".includes(ch)) {
       out += `\\${ch}`;
       continue;
@@ -50,13 +79,32 @@ export function globToRegExp(pattern: string): RegExp {
   return new RegExp(`^${out}$`);
 }
 
+const SIBLING_GLOB_MAX_DEPTH = 16;
+const SIBLING_GLOB_MAX_FILES = 100_000;
+
+/**
+ * Result of a sibling-glob expansion. `truncated` is true when the bounded walk
+ * stopped at its depth or file cap instead of listing the whole tree, so a
+ * caller that pins these siblings can say the set is incomplete.
+ */
+export interface SiblingGlobExpansion {
+  readonly paths: string[];
+  readonly truncated: boolean;
+}
+
 /**
  * Expands glob patterns against files under `root` (bounded, symlink-safe
  * walk). Returns absolute paths sorted by the stable walk order.
+ *
+ * `onError` receives a read error or an `EMAXDEPTH` cutoff; `onTruncated`
+ * receives the `maxFiles` cutoff. Use {@link expandSiblingGlobsWithStatus} when
+ * the caller only needs a single `truncated` flag.
  */
 export function expandSiblingGlobs(
   root: string,
   patterns: readonly string[],
+  onError?: (path: string, error: Error) => void,
+  onTruncated?: (path: string) => void,
 ): string[] {
   const rules = patterns.filter((pattern) => pattern.length > 0).map((pattern) => {
     const parts = pattern.split("/");
@@ -74,8 +122,8 @@ export function expandSiblingGlobs(
   const explicitlyAllows = (prefixes: string[], directories: RegExp[]): boolean =>
     prefixes.every((prefix) => directories.some((re) => re.test(prefix)));
   return walkBounded(absRoot, {
-    maxDepth: 16,
-    maxFiles: 100_000,
+    maxDepth: SIBLING_GLOB_MAX_DEPTH,
+    maxFiles: SIBLING_GLOB_MAX_FILES,
     sortEntries: true,
     skipDir: (path, name) => {
       if (!restrictedDirectories.has(name)) return name.startsWith(".");
@@ -88,5 +136,24 @@ export function expandSiblingGlobs(
       const prefixes = restrictedPrefixes(parts.slice(0, -1));
       return rules.some((rule) => rule.file.test(rel) && explicitlyAllows(prefixes, rule.explicitDirectories));
     },
+    ...(onError !== undefined ? { onError } : {}),
+    ...(onTruncated !== undefined ? { onTruncated } : {}),
   });
+}
+
+/**
+ * Like {@link expandSiblingGlobs}, but also reports whether the walk hit its
+ * cutoff. Depth and read-error cutoffs arrive through `onError`, and the file
+ * cap arrives through `onTruncated` only when more matching entries remained.
+ */
+export function expandSiblingGlobsWithStatus(
+  root: string,
+  patterns: readonly string[],
+): SiblingGlobExpansion {
+  let truncated = false;
+  const markTruncated = (): void => {
+    truncated = true;
+  };
+  const paths = expandSiblingGlobs(root, patterns, markTruncated, markTruncated);
+  return { paths, truncated };
 }

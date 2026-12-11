@@ -53,6 +53,12 @@ Signing fails closed: `--sign-manifest` without `--manifest-key`, a missing key
 file, or a key path without `--manifest` is an error, never a silently unsigned
 manifest.
 
+The payload also records `verificationPassed`, the stage-4 verdict for the run
+that wrote it. Read it together with `defenseScore`: a score on a failed
+verification is not a passing attestation, and `bla verify-manifest` prints the
+failed verdict on its `VALID` line. Manifests written before the field existed
+omit it — absent means "not recorded", never "passed".
+
 ## MCP Tools (`bla` Server)
 
 ### What every client gets
@@ -102,7 +108,7 @@ Argument bounds are enforced before any tool runs: count arguments (`max_artifac
 
 A plain `bla_harden` / `bla harden .` writes `.bla-hardened/`, a **partial mirror** that holds only the hardened files. Nothing ships yet: the build output is unchanged, and the mirror cannot run on its own because untouched assets are not copied into it.
 
-- **`apply: true`** (CLI `--apply`) hardens and then overwrites the build output in place, so the tree that gets packaged is the protected one. Only files inside a build-output directory (`dist/`, `build/`, `out/`, `release/`, `bin/`, `target/`, …) are overwritten — never source files; anything else that was hardened is listed in `notPromoted`. Over MCP the first call answers `confirmation_required` with `wouldOverwrite`; ask the user, then repeat with `confirm_overwrite: true`. Without an explicit `output_directory`, nothing but the promoted files is written into the project.
+- **`apply: true`** (CLI `--apply`) hardens and then overwrites the build output in place, so the tree that gets packaged is the protected one. Only files inside a build-output directory (`dist/`, `build/`, `out/`, `release/`, `bin/`, `target/`, …) are overwritten — never source files; anything else that was hardened is listed in `notPromoted`. Pointing `apply` straight at a build directory (`bla harden dist --apply`) requires the parent directory to be the project that produced it (a `package.json`, `pyproject.toml`, `Cargo.toml`, `go.mod`, `CMakeLists.txt`, `Makefile`, or BLA config, or a configured `input` naming it), so a source project folder that happens to be named `dist` is refused rather than overwritten. Over MCP the first call answers `confirmation_required` with `wouldOverwrite`; ask the user, then repeat with `confirm_overwrite: true`. Without an explicit `output_directory`, nothing but the promoted files is written into the project.
 - The originals are backed up in a per-user state directory outside the project (`~/Library/Caches/bla-agents`, `$XDG_CACHE_HOME/bla-agents`, `%LOCALAPPDATA%\bla-agents`; override with **`BLA_STATE_DIR`**, e.g. a cached path in CI). Running `apply` again hardens from those originals — never hardened code a second time — and a rebuilt file is picked up as new input.
 - **`restore: true`** (CLI `--restore`) puts the originals back and hardens nothing. Files that changed since the apply (a rebuild) are left alone and reported in `skippedModified`.
 - **When the promoted build fails a test or a hot path gets too slow** (hardened functions run extra code on every call): `restore`, then run `apply` again with that one file in `exclude`, or at a lower `intensity`. A re-run always starts from the originals, so the excluded file comes back exactly as the build produced it.
@@ -131,6 +137,17 @@ A plain `bla_harden` / `bla harden .` writes `.bla-hardened/`, a **partial mirro
 | `runId`, `summaryPath` | Unsigned correlation id and summary file for `bla_run_lookup` / `bla_verify`. |
 
 What hardened JavaScript keeps for its callers: exported and top-level function and class names (`fn.name`, `error.name`, `instance.constructor.name`), inheritance, and the export list. Hardened TypeScript starts with `// @ts-nocheck`, so the injected code is not held to the project's `strict` settings.
+
+### Reading a lint report
+
+`bla lint --json` (`bla_lint` `structuredContent`) carries `findings`, `blocking`, `gateCounts`,
+`details` and `coverage`. `coverage` answers what `gateCounts` cannot: one entry per gate that ran,
+with `reports` and `truncated`. `truncated: true` means that gate stopped early — a walk depth/entry
+budget, an unreadable subtree, or a size window — so its empty finding list is not a clean tree: lint
+the remaining files directly, or raise the budget, before shipping. A gate that did not run (the
+protect-time lanes/panel gates when `includeProtectTimeGates: false`) is absent from the list rather
+than reported as clean. Cut-offs also stay visible in the text output through each gate's warning
+finding.
 
 ### Write safety (dry-run, confirmation, receipts)
 

@@ -201,21 +201,21 @@ export function validateElf64Layout(bytes: Buffer): Elf64LayoutSummary {
       });
     }
 
-    // Verify no two PT_LOAD segments have overlapping virtual address ranges
-    const loadSegments = programHeaders.filter(
-      (ph) => ph.type === 1 && ph.memsz > 0n,
-    );
-    for (let i = 0; i < loadSegments.length; i++) {
-      const a = loadSegments[i]!;
-      const aEnd = a.vaddr + a.memsz;
-      for (let j = i + 1; j < loadSegments.length; j++) {
-        const b = loadSegments[j]!;
-        const bEnd = b.vaddr + b.memsz;
-        if (a.vaddr < bEnd && b.vaddr < aEnd) {
-          throw new InvalidNativeBinaryError(
-            `ELF64 PT_LOAD segments ${a.index} and ${b.index} have overlapping virtual address ranges`,
-          );
-        }
+    // Verify no two PT_LOAD segments have overlapping virtual address ranges.
+    // Sort once and compare neighbours, like the section check above: `e_phnum`
+    // is read from the file (up to 65535), so the pairwise scan was O(n^2) and a
+    // 1.8 MB ELF with 32k PT_LOAD entries occupied the process for ~18s per
+    // call - and validateElf64Layout runs several times per protection pass.
+    const loadSegments = programHeaders
+      .filter((ph) => ph.type === 1 && ph.memsz > 0n)
+      .sort((a, b) => (a.vaddr < b.vaddr ? -1 : a.vaddr > b.vaddr ? 1 : 0));
+    for (let i = 1; i < loadSegments.length; i++) {
+      const prev = loadSegments[i - 1]!;
+      const cur = loadSegments[i]!;
+      if (prev.vaddr + prev.memsz > cur.vaddr) {
+        throw new InvalidNativeBinaryError(
+          `ELF64 PT_LOAD segments ${prev.index} and ${cur.index} have overlapping virtual address ranges`,
+        );
       }
     }
   }
@@ -795,6 +795,20 @@ function deriveOddMixPrime32(prng: SeededPrng): number {
  * segments (Issue #176).
  */
 const ISLAND_STRIDE = 64;
+
+/**
+ * Alignment ceilings for the injected Windows PE section.
+ *
+ * `SectionAlignment` / `FileAlignment` are read straight out of the image and
+ * then size `alignUpU32` + `Buffer.alloc` for the new section's raw data (see
+ * `injectMappedWindowsPeDecoySection`). The PE spec caps `FileAlignment` at
+ * 64 KiB and no real image uses a `SectionAlignment` past 1 MiB, but a crafted
+ * image can declare any power of two up to 2 GiB — so a ~1 KiB file would
+ * otherwise force a gigabyte-scale allocation and a multi-gigabyte output.
+ * Anything past these bounds gets the plain shield with no injected section.
+ */
+const MAX_PE_FILE_ALIGNMENT = 0x10000;
+const MAX_PE_SECTION_ALIGNMENT = 0x100000;
 
 function writeInt32BytesLE(val: number): [number, number, number, number] {
   const u = val >>> 0;
@@ -1655,7 +1669,9 @@ function injectMappedWindowsPeDecoySection(
   if (
     !isPowerOfTwoU32(sectionAlignment) ||
     !isPowerOfTwoU32(fileAlignment) ||
-    sectionAlignment < fileAlignment
+    sectionAlignment < fileAlignment ||
+    fileAlignment > MAX_PE_FILE_ALIGNMENT ||
+    sectionAlignment > MAX_PE_SECTION_ALIGNMENT
   ) {
     return { buffer: working, sectionAdded: false, slackPlanted: false };
   }

@@ -6,6 +6,132 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.10.3] — 2026-12-12
+
+Bind-scope runtime-check verification, walk- and scan-cutoff honesty across the JS/WASM/key refuse gates, fail-closed empty polymorph comparisons, unreadable-artifact discovery reporting, ASAR pack header ceiling, `--dry-run` refusal on writing subcommands, and SARIF warning-level fidelity, integrating 12 verified community PRs (thanks @DeryFerd; 369 test files / 2,245 tests passing).
+
+### Security
+- **Bind-scope runtime check shape (#539):** `lintBindScopeFile` and `applyBindScope` require the emitted `(function BLA_BIND_SCOPE_CHECK(){ … })();` check rather than the bare marker text, so a comment or string literal mentioning `BLA_BIND_SCOPE_CHECK` no longer satisfies the bind-scope refuse gate.
+- **JS/WASM refuse-gate walk cut-offs (#540):** `js-aes-unwrap`, `js-wasm-hydrate-dump`, `wasm-param-carrier`, and `panel-derive` discovery report file-cap, depth-cap, and unreadable-directory cut-offs as non-refusing warning findings surfaced in `bla lint` `findings` and `coverage[].truncated`, instead of presenting an unfinished walk as a clean inventory.
+- **Key-file scan-window honesty (#551):** `lintReleaseHygieneFile` reports `release-hygiene-scan-truncated` when a `.pem`, `.key`, or `.p8` file exceeds the 4 KiB head window, so a private-key header past the window is surfaced for manual review rather than read as clean.
+- **Empty polymorph equality gate (#548):** `comparePolymorphArtifacts` with `expect: "same"` requires at least one paired file before reporting `reproducible: true`, so two empty or disjoint trees no longer pass a reproducibility gate on zero evidence.
+
+### Fixed
+- **Unreadable artifacts during discovery and audit (#549):** harden discovery and directory audit record artifacts they cannot open (`discoveryReadErrors` / `unreadableFiles`) and continue with the readable tree, while single-file audit keeps recording open failures (`EPERM`/`EACCES`) as a partial report.
+- **ASAR pack header ceiling (#542):** `packAsarBuffer` refuses to emit an archive whose header JSON exceeds the reader's 32 MiB ceiling (`UnsupportedAsarError`), matching `unpackAsarBuffer` instead of writing an archive BLA cannot read back.
+- **`--dry-run` refused on writing subcommands (#541):** `bla init --dry-run` and `bla emit-headers -o <file> --dry-run` exit 1 with a clear error instead of writing files; `emit-headers` without `-o`, `harden`, `setup`, and `uninstall` keep their preview behaviour.
+- **Skipped scans and unreadable subtrees in `nextSteps` (#543):** `hardenProject` adds action items when the plaintext-survivor scan was skipped or discovery could not read subtrees, so callers reading `nextSteps` see incomplete coverage.
+- **SARIF gate warning level (#546):** `buildPackagingGatesSarif` exports non-refusing findings carrying `severity: "warning"` (cut-off and oversized-input reports) at SARIF `warning` level instead of demoting them to `note`.
+
+### Tests & Documentation
+- **Benchmark target floor (#550), website guides count (#547), and Windows read-only build (#545):** the CLI benchmark smoke test pins the 16-target suite, `website/README.md` describes the guides page against the 26-format registry (pinned against drift), and `packages/bla-readonly/build.mjs` skips `chmod` on Windows like the root build.
+
+## [3.10.2] — 2026-12-11
+
+Claude Code plugin manifest validation fix, exclude-glob wildcard complexity cap, escaped and split literal detection in the plaintext-secret lint, bounded hydrate-dump and panel-derive file reads, honest WASM XOR-mask and integrity-coverage discovery cut-offs, and an odd per-entry additive mixer for encrypted string tables, integrating 7 verified community PRs (thanks @Jackzigen and @DeryFerd; 366 test files / 2,227 tests passing).
+
+### Security
+- **Exclude-glob segment wildcard cap (#533):** `globToRegExp` refuses a glob that chains more than three `*` wildcards inside one path segment (reported as a clean CLI error or MCP `isError` result), closing exponential regex backtracking from project-supplied `.blarc` / `--exclude` patterns while keeping common `*-*-*.min.js` shapes working.
+- **Escaped and split plaintext secrets (#534):** the plaintext-secret lint cooks `\uXXXX`, `\u{…}`, `\xNN`, octal and line-continuation escapes in the tolerant fallback scanner and joins literal-only `+` concatenations in the AST walker (bounded and O(N) over deep bundle chains), so secrets split across literals or hidden behind escapes are flagged instead of slipping past the classifier.
+- **Odd per-entry string-table mixer (#538):** `deriveDecoderMix` keeps the per-entry additive term `a` odd in `[19, 251]` (coprime to 256), so two encrypted string-table rows one keystream-length apart no longer share an identical byte-0 XOR pad every 64 rows.
+
+### Fixed
+- **Claude Code plugin manifest skill path (#532, fixes #531):** `.claude-plugin/plugin.json` declares `./.agents/skills/blind-llm-agents` (matching `marketplace.json` and `.codex-plugin/plugin.json`), so `claude plugin install bla@bla` passes Claude Code's manifest validation; a drift test pins `./`-rooted skill paths across all three manifests.
+- **Bounded `js-wasm-hydrate-dump` and `panel-derive` file reads (#535):** `lintJsWasmHydrateDumpFile` and `lintPanelDeriveAbiFile` check the 8 MiB read ceiling before reading and report an oversized target (`truncated: true`, surfaced in unified `bla lint` `findings` and `coverage`) instead of materialising a multi-GB bundle; non-regular targets are refused cleanly.
+- **WASM XOR-mask discovery cut-off reporting (#536):** `discoverAndLintWasmXorMaskSidecars` reports file-cap, depth-cap, oversized-module and unreadable-directory cut-offs (`wasm-xor-mask-discovery-truncated`, warning) instead of returning an empty finding list for an incomplete inventory, while excluding BLA's own registered hardened outputs.
+- **Integrity-coverage discovery cut-off reporting (#537):** `discoverAndLintIntegrityCoverage` reports file-cap and depth-cap cut-offs through `onTruncated` (surfaced in `bla lint` `coverage` and `findings` alongside unreadable directories), while skipping dependency, virtualenv, and `.bla-hardened/` tooling directories so ordinary source trees without matrices are not flagged.
+
+## [3.10.1] — 2026-12-10
+
+SARIF incomplete-scan honesty, Python `str` octal-escape fidelity and f-string recursion bounds, `harden --apply` build-directory layout checks, fail-closed empty coverage-matrix verification, JS shield seed-identifier collision avoidance, and bounded lint/walk cut-off reporting, integrating 12 verified community PRs (thanks @DeryFerd; 363 test files / 2,200 tests passing).
+
+### Security
+- **Bounded `js-aes-unwrap` file reads (#530):** `lintJsAesUnwrapFile` reads only the 800,000-character scan window (worst-case UTF-8 byte bound) through a non-blocking descriptor and refuses non-regular files, instead of materialising an arbitrarily large bundle named by an explicit CLI or MCP path before the window applied.
+- **Python f-string scanner recursion bound (#518):** the PEP 701 f-string / format-spec scanners in `python-ast-weave.ts` enforce a nesting bound and refuse pathological nesting with `InvalidPythonSourceError` instead of crashing the harden run with an uncaught `RangeError: Maximum call stack size exceeded`.
+- **Python sibling sidecar list bound (#523):** the verifier bounds the `_sc_sidecars_<8hex>` JSON list read out of repository-controlled Python siblings before scanning it for a sidecar binding.
+- **Empty coverage matrix fails sidecar verification (#528):** `bla verify` no longer passes sidecar verification (or keeps its `defenseScore` sidecar credit) from an `integrity-coverage.json` whose `expectedSha256` pins nothing.
+
+### Fixed
+- **SARIF incomplete-scan honesty (#516):** `buildSarifReport` emits `BLA-AUDIT-INCOMPLETE` and `BLA-RELEASE-INCOMPLETE` warnings when an audit bounded its walk, could not read nested artifacts, or did not parse cleanly (`partial`, `failed`, or `recovered`), or when the release source-map scan was partial, instead of exporting an empty `results: []` that code-scanning consumers read as clean.
+- **Python `str` octal escape fidelity (#517):** `decodePlainPythonStringLiteral` keeps three-digit octal escapes above `0o377` (`"\400"`–`"\777"`, U+0100–U+01FF) at their full code point when XOR-encoding customer strings, instead of truncating them to one byte and silently altering the hardened module's runtime strings.
+- **`harden --apply` build-output admission (#527):** a project directory named `dist`, `build`, `out`, `target`, `bin`, or similar is no longer admitted as build output by folder name alone; pointing `apply` directly at a build directory now requires the parent to be the producing project (a Node, Python, Rust, Go, or C/C++ manifest, a BLA config, or a configured `input` build root).
+- **Electron fuse sentinel count truncation (#522):** `inspectElectronFusesBuffer` adds `sentinelCountTruncated`, set when the sentinel scan stopped at its 128-entry cap with more sentinels remaining, while treating a buffer with exactly 128 sentinels as a complete count.
+- **Walk file-cap cut-off reporting (#525):** `walkBounded` adds `onTruncated` (fired only when additional walkable or acceptable entries actually remained), wired into seal-sidecar discovery, sibling-glob expansion, and lane-independence discovery so file-cap cut-offs are reported without flagging exact-cap trees.
+- **Integrity-coverage unreadable directories (#526):** `discoverAndLintIntegrityCoverage` accepts `onUnreadableDirectory`, and both `bla lint` (`coverage`) and MCP `bla_lint_integrity_coverage` surface directories the discoverer could not list as an incomplete inventory rather than a clean scan.
+- **JS shield seed identifier collisions (#529):** the injected `runtimeSeed*` and `runtimeEpoch*` bindings are drawn clear of every identifier in the customer program across all scopes, preventing duplicate-declaration `SyntaxError`s and shadowed seed reads in sources that already use those names.
+
+### Tests
+- **BEAM and UF2 fail-closed contracts (#524):** adds regression suites for the Erlang BEAM and UF2 firmware parsers covering missing containers, truncated forms, out-of-bounds chunk sizes, non-whole block counts, malformed trailing blocks, and byte-exact preservation of original UF2 blocks.
+
+### Documentation
+- **`harden --apply` direct build-directory requirement (#527):** `docs/cli-and-mcp.md` documents the parent-project check applied when `apply` targets a build directory directly.
+
+## [3.10.0] — 2026-12-10
+
+`--fail-under` CI gating and partial-protection exit codes for `bla protect`, bounded lane-independence and plaintext-secret file reads, sanitized bundler skip warnings, and modeled-estimate showcase copy, integrating 5 verified community PRs (thanks @DeryFerd; 351 test files / 2,151 tests passing).
+
+### Added
+- **`--fail-under` gating for `bla protect` (#513):** `bla protect` now enforces `--fail-under <n>` against `afterAudit.exposureScore` (exit 2 when the score exceeds `n`; inclusive threshold matching `bla audit`), so a CI pipeline can gate the protected artifact in one command instead of running `bla audit` a second time.
+
+### Security
+- **Bounded lane-independence and plaintext-secret file reads (#511):** `lintLaneIndependenceFile` and `lintPlaintextSecretsFile` (backing `bla lint`, `bla lint-lanes`, MCP `bla_lint_lanes` / `bla_lint_plaintext_secrets`, and harden's pre-flight lane scan) stat the target before reading, refuse non-regular files without opening them, and return a `lane-input-oversized` / `plaintext-input-oversized` warning report (`truncated: true`) for files past 8 MiB instead of materializing the whole file before the character scan window applies.
+- **Bundler skip-warning terminal sanitization (#514):** the Vite/Rollup, Webpack, and esbuild plugins pass chunk names, transform error messages, and the build-end unshielded-chunk summary through `sanitizeTerminalText` before `console.warn`, so a crafted file name or parser message cannot rewrite the operator's terminal during a build.
+
+### Fixed
+- **`bla protect` partial-protection exit code (#512):** `bla protect` now exits 2 when `metrics.inlineScriptsFailed > 0` (inline `<script>` bodies that shipped unprotected) or `protectionWarnings` is non-empty (an EVM runtime past the EIP-170 deployment cap, a requested Node integrity binding dropped for a browser bundle, or a self-seal sibling glob cut off at its walk limit), alongside the existing `protectionSkipped` check.
+
+### Documentation
+- **Showcase benchmark modeled-estimate copy (#515):** the showcase page's meta, Open Graph, Twitter, JSON-LD, and runtime i18n descriptions describe token amplification as modeled internal estimates (not metered agent bills) and describe fixture checks as per-fixture execution, query, or structural checks rather than a blanket "100% runtime equivalence" claim.
+
+## [3.9.1] — 2026-12-09
+
+Fail-closed browser WASM sidecar loading, guarded and bounded file reads across manifests, lints, bind-scope, and sidecars, DEX parser memory/overflow hardening, and report/terminal sanitization honesty, integrating 15 verified community PRs (thanks @DeryFerd; 347 test files / 2,137 tests passing).
+
+### Security
+- **Browser WASM sidecar loader fail-closed (#501):** `generateSidecarWasmBrowserLoaderSnippet` throws at load when `WebAssembly` or `crypto.subtle` is unavailable (e.g. non-secure contexts) instead of returning early and leaving `WebAssembly.instantiate` / `compile` unpatched so stripped modules load unverified.
+- **Guarded attestation manifest read (#507):** `verifyManifestFile` reads the manifest through a single guarded descriptor (`lstat` + `O_NOFOLLOW`/`O_NONBLOCK`, 2 MiB cap, `dev`/`ino` and `mtime`/`ctime` re-checks), matching the pinned-key and artifact readers and refusing symlinks, FIFOs, and files swapped during the read.
+- **Bounded lint, contract, and sidecar reads (#502, #505, #506):** `bind-scope.json` (1 MiB) and its paired entry (8 MiB) fail closed with `oversized-contract` / `oversized-entry` instead of being read whole; the WASM xor-mask and seal known-plaintext lints read explicit `.wasm` files through a descriptor capped at their 32 MiB scan window; ASAR sidecars and self-seal sibling digests enforce `MAX_SIDECAR_ENTRY_BYTES` before reading.
+- **Config input containment (#498):** `loadBlaConfig` rejects a config-supplied `input` that is absolute or escapes the config directory (mirroring the `output` guard), so a cloned repository's config cannot point zero-argument `protect` / `defend` / `harden` at files outside the checkout; explicit positional targets remain operator-controlled.
+- **DEX string pool budget & sleb128 overflow (#497, #508):** `parseDexLayout` shares decoded `string_data` items across repeated `string_ids` offsets and bounds the aggregate pool at `2 × file size + 64 KiB`, stopping quadratic memory amplification from overlapping runs; `readSleb128` rejects five-byte encodings with a continuation bit or invalid sign-extension bits, matching `readUleb128`.
+- **Terminal invisible-mark sanitization (#492):** `sanitizeTerminalText` also replaces U+061C (Arabic Letter Mark), U+00AD (soft hyphen), U+180E (Mongolian vowel separator), and U+2060–U+2064 (word joiner / invisible operators) in rendered paths and messages.
+
+### Fixed
+- **Browser-bundle binding skip warning (#499):** `bla protect --self-seal` / `--sidecar-entangle` records a `protectionWarnings` entry when the target is classified as a browser bundle, so dropping a Node-only integrity binding is reported instead of silently succeeding.
+- **Sibling-glob walk-cutoff warning (#510):** `expandSiblingGlobsWithStatus` / `resolveSelfSealSiblingPathsWithStatus` report depth and file-cap cutoffs, and `bla protect` adds a `protectionWarnings` entry when the requested self-seal sibling set is incomplete.
+- **Verify-weave `filesVerified` honesty (#500):** `verifyWeaveTarget` counts only files the dispatch actually examined in `filesVerified` (excluding `.wasm` / `.pyc` / other binary candidates) and sets `truncated` when format-skipped candidates were not examined.
+- **Python `stringsEncoded` honesty (#504):** `protectPythonSource` counts only plain string literal runs the encoder actually rewrote, excluding runs abandoned next to f-string, raw, or bytes tokens.
+- **Packaging-gate SARIF rule severity (#494):** `buildPackagingGatesSarif` raises a rule's `defaultConfiguration.level` to the worst finding it carries (`note` → `error`) instead of keeping the first finding's level.
+- **Benchmark After-BLA status (#493):** `formatBenchmarkReport` derives each row's After column status from `after.examinationStatus` (`LIMITED` vs `COMPLETE`) instead of printing a hardcoded `LIMITED`.
+
+## [3.9.0] — 2026-12-09
+
+Per-gate lint coverage reporting, stage-4 verdicts in defense attestation manifests, scan-cutoff and unreadable-target honesty across lints, audit, and restore previews, and parser, path, and allocation safety bounds, integrating 13 verified community PRs (thanks @DeryFerd; 340 test files / 2,121 tests passing).
+
+### Added
+- **Per-gate lint coverage block (#489):** `bla lint --json` and MCP `bla_lint` return `coverage` (`gate`, `reports`, `truncated`) for each gate that ran, so a walk cut-off, size window, or unreadable subtree is visible to CI jobs instead of reading as a clean scan; gates that did not run are omitted rather than reported as clean.
+
+### Fixed
+- **Release-hygiene unreadable candidates (#484):** `readBoundedHead` distinguishes an absent `.env` / key file from one that exists but cannot be read (or is not a regular file), raising `release-hygiene-unreadable` and refusing `bankrupt` / `maximum` harden instead of reporting "No release-hygiene leaks detected."
+- **Seal-sidecar walk cut-offs (#485):** `discoverAndLintSealSidecars` collects `walkBounded` depth and unreadable-directory cut-offs and emits a `seal-walk-truncated` warning rather than a silent clean seal gate.
+- **Defense manifest verification verdict (#487):** `bla defend --manifest` records `verificationPassed` (stage 4's verdict) next to `defenseScore`; `verifyManifestFile` surfaces it (leaving older manifests `undefined` rather than inventing a pass), `bla verify-manifest` notes a `false` verdict on its `VALID` line, and the published manifest schema documents the optional field.
+- **Single-file unreadable audits (#491):** `auditTarget` guards format detection and single-file reads so an unreadable target returns `parseStatus: "partial"` with an `unreadableFiles` entry (matching directory audits) instead of aborting with a raw filesystem error; missing/unsupported targets still fail as before.
+- **Restore dry-run honesty (#490):** `bla harden --restore --dry-run` reports promoted files it cannot inspect in `unreadable` with `status: "failed"` (exit 2), matching the real restore instead of printing a clean preview.
+- **CLI `--dry-run` validation (#486):** `bla defend --dry-run` and `bla protect --dry-run` fail argument validation (exit 1) instead of ignoring the flag and writing hardened output.
+- **Config output containment (#479):** `loadBlaConfig` rejects a config-supplied `output` that is absolute, escapes the config directory, or names the directory itself, so a cloned repository's config cannot overwrite files outside the project; explicit `--output` remains operator-controlled.
+- **DEX uleb128 overflow (#481):** `readUleb128` in `dex-layout.ts` rejects six-byte encodings and fifth bytes carrying bits above bit 31 before JavaScript's mod-32 shift wraps crafted counts and offsets.
+- **Native PE alignment bounds (#477):** `injectMappedWindowsPeDecoySection` caps image-declared `FileAlignment` (64 KiB) and `SectionAlignment` (1 MiB) before sizing decoy-section allocations, falling back to the plain shield on crafted gigabyte-scale alignments.
+- **CrackMe build `--out` guard (#482):** `scripts/crackme/out-dir.mjs` refuses `--out` values that would `rm -rf` the checkout, its parents, the home directory, the working directory, or a filesystem root across the v6, v8, and v9 CrackMe builds.
+- **Release retry completion flag (#488):** `planNpmPublishRetry` derives `allCompletedAfterPlan` from remaining publish work instead of returning a constant `true`.
+
+### Performance
+- **ELF64 PT_LOAD overlap scan (#480):** `validateElf64Layout` sorts `PT_LOAD` segments by virtual address and compares neighbours instead of every pair, reducing validation of crafted 32k-segment images from ~18s per call to milliseconds while preserving the overlap verdict and segment indices.
+
+### Tests
+- **Regression coverage (#477, #479–#482, #484–#491):** Adds suites for PE alignment bounds, config output containment, ELF64 PT_LOAD overlap complexity, DEX uleb128 overflow, the CrackMe `--out` guard (with `HOME` isolated from runner checkouts), unreadable release-hygiene candidates, seal-walk cut-offs, CLI `--dry-run` refusals, manifest verification verdicts, release retry completion flags, per-gate lint coverage, unreadable restore previews, and unreadable single-file audits.
+
+### Documentation
+- **Lint coverage & manifest verdict reference (#487, #489):** Documents how to read `bla_lint`'s `coverage` block and the defense manifest's `verificationPassed` field in `docs/cli-and-mcp.md`.
+
 ## [3.8.3] — 2026-12-08
 
 CLI terminal-output sanitization completeness, MCP annotation honesty for the external red-team harness, Windows symlink test visibility, and CLI/MCP documentation parity, integrating 5 verified community PRs (thanks @DeryFerd; 328 test files / 2,077 tests passing).

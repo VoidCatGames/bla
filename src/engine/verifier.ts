@@ -270,6 +270,18 @@ function verifyBoundSidecarsOffline(
         pins.push(pin.toLowerCase());
         pinsByFile.set(relNode, pins);
       }
+      // A matrix that pins nothing justifies nothing: the artifact's own
+      // preamble is the only remaining evidence. Passing here would report
+      // sidecar verification (and keep its defenseScore credit) for a tree
+      // whose binding was stripped and whose matrix was emptied.
+      if (pinsByFile.size === 0) {
+        return {
+          applicable: true,
+          ok: false,
+          reason:
+            "integrity-coverage.json pins no files, so no sibling digest was verified; regenerate the matrix with a self-seal/sidecar-entangle run, or remove it so the artifact's own preamble is checked",
+        };
+      }
       for (const [relNode, pins] of pinsByFile) {
         const actual = sha256Hex(readBoundedSibling(coverage.dir, relNode));
         const badPin = pins.find((pin) => pin !== actual);
@@ -612,10 +624,7 @@ export function verifyTarget(
           try {
             if (statSync(pyPath).size > 1024 * 1024) continue;
             const pyText = readFileSync(pyPath, "latin1");
-            const sidecarMatch = pyText.match(/_sc_sidecars_[0-9a-f]{8}\s*=\s*(\[[^\n]+\])/);
-            if (!sidecarMatch || !pyText.includes("integrity binding mismatch")) continue;
-            const list = JSON.parse(sidecarMatch[1]!) as unknown;
-            if (Array.isArray(list) && list.includes(selfBase)) {
+            if (pythonSiblingDeclaresSidecar(pyText, selfBase)) {
               effectiveSidecarEntangleEnabled = true;
               break;
             }
@@ -852,4 +861,28 @@ export function verifyTarget(
       clientProtected: afterAudit.protectionStatus === "BLA_PROTECTED",
     }),
   };
+}
+
+/** Upper bound on the `_sc_sidecars` JSON list a Python sibling may declare. */
+const MAX_PY_SIBLING_SIDECAR_ITEMS = 4096;
+
+/**
+ * True when a Python sibling binds `selfBase` in its `_sc_sidecars_<8hex>` list.
+ * The list is parsed out of repository-controlled text, so it is bounded before
+ * use and a malformed one is treated as "no binding" rather than throwing.
+ */
+export function pythonSiblingDeclaresSidecar(pyText: string, selfBase: string): boolean {
+  const sidecarMatch = pyText.match(/_sc_sidecars_[0-9a-f]{8}\s*=\s*(\[[^\n]+\])/);
+  if (!sidecarMatch || !pyText.includes("integrity binding mismatch")) return false;
+  let list: unknown;
+  try {
+    list = JSON.parse(sidecarMatch[1]!);
+  } catch {
+    return false;
+  }
+  return (
+    Array.isArray(list) &&
+    list.length <= MAX_PY_SIBLING_SIDECAR_ITEMS &&
+    list.includes(selfBase)
+  );
 }

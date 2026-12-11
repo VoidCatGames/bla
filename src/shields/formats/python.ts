@@ -732,7 +732,12 @@ function decodePlainPythonStringLiteral(raw: string, prefixLength: number): stri
     } else if (next >= "0" && next <= "7") {
       let oct = next;
       while (oct.length < 3 && body[i + 1] >= "0" && body[i + 1] <= "7") oct += body[++i];
-      out += String.fromCodePoint(parseInt(oct, 8) & 0xff);
+      // A `str` octal escape yields the code point itself (up to 0o777), not a
+      // single byte: `"\777"` is U+01FF and `"\400"` is U+0100. The `& 0xff`
+      // truncation below is only correct for a *bytes* literal, which this
+      // decoder never sees, so it silently corrupted \400-\777 into the wrong
+      // character while still counting the literal as encoded.
+      out += String.fromCodePoint(parseInt(oct, 8));
     } else if (next === "x" || next === "u" || next === "U") {
       const len = next === "x" ? 2 : next === "u" ? 4 : 8;
       const hex = body.slice(i + 1, i + 1 + len);
@@ -799,13 +804,15 @@ function encodePythonCustomerStrings(
       if (decoded === null) break;
       run.push({ decoded });
       end = t.end;
-      encodedCount++;
       j++;
     }
     if (run.length === 0) continue;
     // Runs bordering an f-string / raw / bytes token participate in a mixed
     // implicit concatenation (`F"{x}" 'glue'` or `b"..." "..."`): leave them intact.
     if (significant[i - 1]?.kind === "string" || significant[j]?.kind === "string") continue;
+    // Count only after the run is accepted: an abandoned run (f-string / bytes
+    // neighbour) stays plaintext, so it must not appear in `stringsEncoded`.
+    encodedCount += run.length;
     // Fold implicitly concatenated plain literals into one call so the decoded AST
     // has the exact single `Constant` node Python compiles for `"a" "b"`.
     const combined = run.map((r) => r.decoded).join("");
