@@ -18,7 +18,7 @@ import { physicalPath } from "../core/output-path.js";
 import { compileExcludeMatcher } from "../core/exclude.js";
 
 export { compileExcludeMatcher };
-import { classifyBrowserBundles } from "./browser-bundle.js";
+import { classifyBrowserBundlesWithStatus } from "./browser-bundle.js";
 import { isKnownBlaOutput, registerBlaOutput, resolveBlaStateRoot } from "../core/output-registry.js";
 import { lintPlaintextSecretsFile } from "./plaintext-secret-lint.js";
 import {
@@ -538,6 +538,12 @@ export interface HardenProjectReport {
     readonly relativePath: string;
     readonly reason: string;
   }[];
+  /**
+   * True when the browser/Node classification read all the HTML pages it
+   * allows and more exist, so a browser bundle may have been classified as
+   * Node. The verdicts are still usable, but they are not a complete scan.
+   */
+  readonly browserBundleHtmlScanTruncated?: boolean;
   /**
    * Python module that now checks its hardened sibling files when it is
    * imported (sidecar entanglement). The check needs those files as shipped:
@@ -2037,6 +2043,11 @@ function withNextSteps(
       `The integrity binding (self_seal / sidecar_entangle) does not cover ${skipped.length} artifact(s) — ${skipped.slice(0, 3).map((b) => b.relativePath).join(", ")}${skipped.length > 3 ? ", …" : ""}; integrityBindingSkipped gives the reason for each. They are still hardened, but tampering with them is not detected at load time (for a web build use server-side checks and Subresource Integrity).`,
     );
   }
+  if (report.browserBundleHtmlScanTruncated === true) {
+    steps.push(
+      "The browser/Node classification stopped at its HTML page cap and more pages exist, so a front-end bundle may have been classified as Node. Hardening still succeeded, but re-run with a smaller tree or harden the front-end chunks separately if a binding was added where a page cannot load it.",
+    );
+  }
   if (report.outputSize !== undefined) {
     const { inputBytes, outputBytes, largestGrowth } = report.outputSize;
     const growth = outputBytes - inputBytes;
@@ -2153,6 +2164,15 @@ function withNextSteps(
   ) {
     steps.push(
       'Several artifacts ship together: add "self_seal": true (and "sidecar_entangle": true) so the entry module refuses to run when a sibling file is swapped or stripped.',
+    );
+  }
+  if (
+    report.selfSeal === true &&
+    report.hardenedCount > 0 &&
+    options.selfSealAllowInspector !== true
+  ) {
+    steps.push(
+      'Self-seal measures the host process as well as the files. In hard-fail mode the hardened entry throws "integrity check failed" when it is launched with --inspect* or --debug*, a preload (NODE_OPTIONS=--require / --import / -r), a patched Function.prototype.toString or node:fs, or an active node:inspector session. Deploy without those flags; for a debug build pass "self_seal_allow_inspector": true (CLI --self-seal-allow-inspector), which drops the env fingerprint.',
     );
   }
   if (
@@ -2394,10 +2414,11 @@ function hardenProjectCore(
   const jsDiscovered = discovered.filter(
     (a) => a.format === "javascript" || a.format === "typescript",
   );
-  const browserBundles = classifyBrowserBundles(
+  const browserClassification = classifyBrowserBundlesWithStatus(
     discovered.filter((a) => a.format === "javascript" || a.format === "typescript" || a.format === "html-bundle"),
     absDir,
   );
+  const browserBundles = browserClassification.verdicts;
   const hasNodeJsHost = jsDiscovered.some((a) => !browserBundles.has(a.path));
   const integrityBindingRequested =
     options.selfSeal === true || options.sidecarEntangle === true;
@@ -2647,6 +2668,9 @@ function hardenProjectCore(
     ...(discovery.nextOffset !== undefined ? { nextOffset: discovery.nextOffset } : {}),
     ...(integrityBindingSkipped.length > 0
       ? { integrityBindingSkipped: integrityBindingSkipped.slice() }
+      : {}),
+    ...(browserClassification.htmlScanTruncated
+      ? { browserBundleHtmlScanTruncated: true as const }
       : {}),
     ...(discovery.readErrors.length > 0
       ? { discoveryReadErrors: discovery.readErrors }
@@ -4321,6 +4345,7 @@ function hardenProjectCore(
       ) {
         let entryBytes: Buffer = readFileSync(designatedEntryOutput);
         let repinned = false;
+        const repinFailures: string[] = [];
         for (const s of summaries) {
           if (!s.success || s.outputPath === designatedEntryOutput) continue;
           const pinned = outputShaAfterProtect.get(s.outputPath);
@@ -4330,7 +4355,12 @@ function hardenProjectCore(
           const stale = Buffer.from(pinned, "latin1");
           const fresh = Buffer.from(current, "latin1");
           let at = entryBytes.indexOf(stale);
-          if (at === -1) continue;
+          if (at === -1) {
+            repinFailures.push(
+              `${s.relativePath}: entry does not pin its pre-entanglement hash`,
+            );
+            continue;
+          }
           let replacedHere = false;
           while (at !== -1) {
             // Only repin self-seal `expected = { "<rel>": "<sha256>" }` property
@@ -4352,7 +4382,23 @@ function hardenProjectCore(
             }
             at = entryBytes.indexOf(stale, at + stale.length);
           }
-          if (replacedHere) repinned = true;
+          if (replacedHere) {
+            repinned = true;
+          } else {
+            repinFailures.push(
+              `${s.relativePath}: hash found in entry but not as an expected-sibling pin`,
+            );
+          }
+        }
+        if (repinFailures.length > 0) {
+          // A sibling was rewritten after the entry pinned it, and the entry
+          // still pins the stale hash: the hardened tree would refuse its own
+          // integrity at startup. Name it and fail the run (same contract as
+          // the post-pass catch below) instead of shipping a self-rejecting
+          // tree behind a green report.
+          throw new Error(
+            `self-seal re-pin missed ${repinFailures.length} sibling(s): ${repinFailures.join("; ")}`,
+          );
         }
         if (repinned) {
           const refinalized = finalizeSelfSealSelfDigest(entryBytes);

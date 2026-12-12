@@ -47,6 +47,10 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { basename, dirname, isAbsolute, join, posix, relative } from "node:path";
+import {
+  readBoundedRegularFile,
+  type BoundedRegularFileRead,
+} from "../../core/bounded-read.js";
 import { isBuiltin } from "node:module";
 import {
   INTEGRITY_COVERAGE_SCHEMA,
@@ -376,6 +380,12 @@ export function collectSidecarVerifyParts(options: {
   readonly baseDir?: string;
   readonly requireBaseDir?: boolean;
   readonly missingPolicy: "marker" | "fail";
+  /**
+   * Ceiling for a disk sidecar read. Defaults to
+   * {@link MAX_SIDECAR_VERIFY_PART_BYTES}; tests lower it to exercise the
+   * bounded-read refusal without a 256 MiB fixture.
+   */
+  readonly maxBytes?: number;
 }): SidecarPartsCollection {
   const parts: SidecarBindingPart[] = [];
   for (const label of options.sidecarPaths) {
@@ -398,44 +408,42 @@ export function collectSidecarVerifyParts(options: {
       continue;
     }
     const abs = isAbsolute(label) ? label : join(options.baseDir, label);
+    // `statSync` + `readFileSync` followed a swapped symlink and enforced the
+    // ceiling on the pre-swap size. The shared reader pins the descriptor,
+    // refuses a link/FIFO/device, and enforces the size from `fstat`.
+    const ceiling = options.maxBytes ?? MAX_SIDECAR_VERIFY_PART_BYTES;
+    let read: BoundedRegularFileRead;
     try {
-      if (!existsSync(abs)) {
-        if (options.missingPolicy === "fail") {
-          return { ok: false, reason: `sidecar ${label} missing on disk` };
-        }
-        parts.push({
-          pathLabel: label,
-          bytes: new TextEncoder().encode(`missing:${label}`),
-        });
-        continue;
-      }
-      const st = statSync(abs);
-      if (st.isFile() && st.size > MAX_SIDECAR_VERIFY_PART_BYTES) {
-        return {
-          ok: false,
-          reason: `sidecar ${label} is ${st.size} bytes, above the ${MAX_SIDECAR_VERIFY_PART_BYTES}-byte offline-verify ceiling; refusing to read it whole`,
-        };
-      }
-      if (!st.isFile()) {
-        if (options.missingPolicy === "fail") {
-          return { ok: false, reason: `sidecar ${label} unreadable` };
-        }
-        parts.push({
-          pathLabel: label,
-          bytes: new TextEncoder().encode(`missing:${label}`),
-        });
-        continue;
-      }
-      parts.push({ pathLabel: label, bytes: readFileSync(abs) });
+      read = readBoundedRegularFile(abs, ceiling);
     } catch {
-      if (options.missingPolicy === "fail") {
-        return { ok: false, reason: `sidecar ${label} unreadable` };
-      }
-      parts.push({
-        pathLabel: label,
-        bytes: new TextEncoder().encode(`missing:${label}`),
-      });
+      // An open/read failure (EACCES, EIO, or a symlink swap refused by
+      // O_NOFOLLOW as ELOOP) is an unreadable sidecar, not an exception out of
+      // the verifier.
+      read = { kind: "not-regular", detail: "unreadable" };
     }
+    if (read.kind === "ok") {
+      parts.push({ pathLabel: label, bytes: read.bytes });
+      continue;
+    }
+    if (read.kind === "too-large") {
+      return {
+        ok: false,
+        reason: `sidecar ${label} is ${read.bytes} bytes, above the ${ceiling}-byte offline-verify ceiling; refusing to read it whole`,
+      };
+    }
+    if (options.missingPolicy === "fail") {
+      return {
+        ok: false,
+        reason:
+          read.kind === "missing"
+            ? `sidecar ${label} missing on disk`
+            : `sidecar ${label} unreadable`,
+      };
+    }
+    parts.push({
+      pathLabel: label,
+      bytes: new TextEncoder().encode(`missing:${label}`),
+    });
   }
   return { ok: true, parts };
 }
@@ -1299,6 +1307,14 @@ export interface SidecarWasmLoaderInjectOptions {
   readonly carrier?: SidecarJsCarrier;
   readonly bindingName?: string;
   /**
+   * Enforcement mode for this emitted hook. The runtime must never read it back
+   * out of the artifact: `softFold` is not part of the binding digest, so a note
+   * edited to claim soft-fold would otherwise downgrade strip⇒fail to a no-op.
+   * Defaults to hard (throw on mismatch), which is what bind-time hard mode
+   * produces.
+   */
+  readonly softFold?: boolean;
+  /**
    * Optional absolute directory used to resolve relative sidecar paths from
    * the note. When omitted, the hook uses the loader file's directory
    * (`__dirname` / `import.meta.url`).
@@ -1364,6 +1380,7 @@ export function generateSidecarWasmLoaderSnippet(
   const bindingName = options.bindingName ?? `${WASM_SIDECAR_LOADER_MARKER}_${tag}`;
   assertJsBindingName(bindingName);
   const isEsm = options.carrier === "module";
+  const softFold = options.softFold === true;
   const reqHelperAlias = `_resolveWasmLoaderRequire_${tag}`;
   const idsLiteral = JSON.stringify(list);
   const sectionLiteral = JSON.stringify(WASM_SIDECAR_SECTION_NAME);
@@ -1500,7 +1517,7 @@ export function generateSidecarWasmLoaderSnippet(
   lines.push(`    var seedTag = typeof note.seedTag === "string" ? note.seedTag : "bla-sidecar-v1";`);
   lines.push(`    var entryPath = typeof note.entryPath === "string" ? note.entryPath : "";`);
   lines.push(`    var sidecarPaths = Array.isArray(note.sidecarPaths) ? note.sidecarPaths.filter(function(p){ return typeof p === "string" && p.length > 0; }) : [];`);
-  lines.push(`    var softFold = note.softFold === true;`);
+  lines.push(`    var softFold = ${softFold ? "true" : "false"};`);
   lines.push(`    var baseDir = __resolveBase();`);
   lines.push(`    var h = _c.createHash("sha256");`);
   lines.push(`    h.update(entryPath);`);
@@ -1624,6 +1641,7 @@ export function entangleWasmLoaderWithSidecars(options: {
   readonly wasmBytes: Uint8Array;
   readonly carrier?: SidecarJsCarrier;
   readonly baseDir?: string;
+  readonly softFold?: boolean;
 }): {
   readonly code: string;
   readonly inject: SidecarWasmLoaderInjectResult;
@@ -1635,6 +1653,7 @@ export function entangleWasmLoaderWithSidecars(options: {
     carrier: options.carrier ??
       (parseNodeRuntimeJavaScript(options.loaderSource).sourceType === "module" ? "module" : "commonjs"),
     baseDir: options.baseDir,
+    softFold: options.softFold === true,
   });
   return {
     code: prependWasmSidecarLoaderHook(options.loaderSource, inject.preamble),
@@ -2699,7 +2718,11 @@ export function generateSidecarPycLoaderSnippet(
   lines.push(
     `                return _sc_buf_${tag}[:_sc_start_${tag}] + _sc_buf_${tag}[_sc_end_${tag}:]`,
   );
-  lines.push(`        return _sc_buf_${tag}[: max(0, _sc_at_${tag} - 5)]`);
+  // Unframed marker: not ours. Return the buffer untouched, exactly like
+  // `stripPycSidecarMarshalNote` on the TS side; truncating from a guessed
+  // offset would delete the tail of the marshaled code object and diverge
+  // the loader identity from the host identity.
+  lines.push(`        return _sc_buf_${tag}`);
   lines.push(`    def _sc_extract_${tag}(_sc_buf_${tag}):`);
   lines.push(`        _sc_at_${tag} = _sc_buf_${tag}.rfind(_sc_marker_b_${tag})`);
   lines.push(`        if _sc_at_${tag} < 0:`);
