@@ -15,6 +15,7 @@ import type {
   ReaSemanticSimulationResult,
 } from "../core/types.js";
 import { unpackAsarBuffer } from "../shields/formats/asar.js";
+import { isApplePlistEnclaveShield } from "../shields/formats/apple-plist.js";
 import { inspectWasmBinary, listWasmCustomSectionPayloads } from "../shields/formats/wasm.js";
 import {
   containsHoneySourceMap,
@@ -671,6 +672,10 @@ function auditTargetUncached(
   let skippedDirectories = 0;
   let skippedFiles = 0;
   let skippedBytes = 0;
+  // A bound that actually left an entry out. `skippedFiles` also counts
+  // non-regular members and stat failures, which are coverage gaps but not
+  // truncation, so the parse verdict tracks this flag instead.
+  let walkTruncated = false;
 
   // Directory targets have no single format; keep every member format so
   // verify can apply the same honesty caps a single-file run would.
@@ -687,6 +692,7 @@ function auditTargetUncached(
     const walkDir = (dir: string, depth = 0): void => {
       if (depth > MAX_DIR_DEPTH) {
         skippedDirectories++;
+        walkTruncated = true;
         return;
       }
       let entries: Dirent[];
@@ -705,6 +711,7 @@ function auditTargetUncached(
         entriesSeen++;
         if (entriesSeen > MAX_DIR_ENTRIES) {
           skippedDirectories++;
+          walkTruncated = true;
           break;
         }
         if (entry.name === "node_modules" || entry.name === ".git") continue;
@@ -729,6 +736,7 @@ function auditTargetUncached(
         if (stat.size > MAX_FILE_BYTES) {
           skippedFiles++;
           skippedBytes += stat.size;
+          walkTruncated = true;
           continue;
         }
         const ext = extname(entry.name).toLowerCase();
@@ -818,7 +826,11 @@ function auditTargetUncached(
     }
     sha256 = hash.digest("hex");
     sim = {
-      parseStatus: unreadableFiles.length > 0 ? "partial" : "complete",
+      // A bounded scan that left entries out is not a complete scan: a caller
+      // reading `parseStatus === "complete"` must not conclude the whole tree
+      // was examined. Cap-driven skips are reported in `walkSkipped`.
+      parseStatus:
+        unreadableFiles.length > 0 || walkTruncated ? "partial" : "complete",
       examinationStatus: limits.size > 0 ? "limited" : "complete",
       triggeredResourceLimits: [...limits],
       semanticUncertainties: [...uncertainties],
@@ -1369,10 +1381,12 @@ function auditTargetUncached(
         const textLatin1 = rawBytes.toString("latin1");
         const tarpitLiterals = textLatin1.match(/Enclave\.Ring0\.Tarpit_\d+_[0-9a-f]{8}:/g);
         const literalCount = tarpitLiterals ? tarpitLiterals.length : 0;
-        isProtected =
-          validIl2cppMagic &&
-          textLatin1.includes("BLA-IL2CPP-SHIELD") &&
-          literalCount >= 16;
+        // Structural recognition (anti static de-blinding): count the tarpit
+        // literals the shield plants rather than matching the old fixed
+        // `[BLA-IL2CPP-SHIELD]` trailer marker, which a stripper could key on.
+        // Pre-existing artifacts still classify because they carry the same
+        // literals.
+        isProtected = validIl2cppMagic && literalCount >= 16;
         measuredDecoys = isProtected ? literalCount : 0;
       }
       exposedItems.push({
@@ -1518,9 +1532,9 @@ function auditTargetUncached(
               /BLAEnclaveAttestationAuthority|BLAEnclaveVsockDelegationCID|BLACanaryCredential_\d+|BLATransportEndpoint_\d+|BLASystemDiagnostic_\d+/g,
             );
             const matchCount = blaKeys ? blaKeys.length : 0;
-            isProtected =
-              objectRegion.includes("BLAEnclaveAttestationAuthority") &&
-              matchCount >= 4;
+            // Key names are a self-assertion: require the composition a real
+            // protect run writes, not a count of `BLA*` strings.
+            isProtected = isApplePlistEnclaveShield(objectRegion);
             measuredDecoys = isProtected ? matchCount : 0;
           }
         }
@@ -1533,7 +1547,10 @@ function auditTargetUncached(
           /<!DOCTYPE\s+plist\b[^>]*\[[^\]]*\]\s*>/i.test(text);
         const blaKeys = text.match(/<key>BLA[A-Za-z0-9_]+<\/key>/g);
         const blaKeyCount = blaKeys ? blaKeys.length : 0;
-        isProtected = hasValidPlistStructure && blaKeyCount >= 4;
+        // A valid plist wrapper plus `BLA*` keys is not proof of a shield run:
+        // require the entitlement composition `buildPlistEntries` writes (see
+        // isApplePlistEnclaveShield), matching the WASM payload standard.
+        isProtected = hasValidPlistStructure && isApplePlistEnclaveShield(text);
         measuredDecoys = isProtected ? blaKeyCount : 0;
       }
       exposedItems.push({

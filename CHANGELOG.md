@@ -6,6 +6,58 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.10.7] — 2026-12-14
+
+C1-safe MCP tool and error output, constant-time manifest digest and pinned-key comparison, descriptor-ceiling enforcement for bounded sidecar reads, public-key lint precision without clearing private-key bundles, fail-closed single-file re-hardening and unreadable-candidate lint reporting, honest bounded-scan and skipped-shield verdicts, real shared-buffer decompiler aliasing, truthful WASM decoy metrics, a suite-level benchmark verdict, and Node 22.23.4 floor / version-sync alignment, integrating 17 verified community PRs (thanks @DeryFerd; 409 test files / 2,367 tests passing).
+
+### Security
+- **C1-safe MCP tool results and error text (#612):** `handleMcpRequest` serializes tool `content` text through `stringifySanitizedJson` and escapes last-resort error text through a shared `escapeNonAsciiForTerminal` helper, so artifact names carrying C1 control bytes (`U+0080`–`U+009F`) cannot reach host terminals while `structuredContent` keeps raw values and the JSON text round-trips.
+- **Constant-time manifest comparisons (#605):** `verifyManifestFile` compares the pinned public key and artifact SHA-256 digest as bytes with `crypto.timingSafeEqual` behind length checks, matching the signature verifier's SPKI DER comparison while keeping every failure reason byte-identical.
+- **Bounded sidecar read ceiling enforcement (#600):** `readBoundedRegularFile` reads exactly the descriptor `fstat` size in a loop instead of calling `readFileSync(fd)` to EOF, so a file that grows after `fstat` cannot return more bytes than the documented ceiling.
+- **Public-key plaintext-lint precision (#606):** `classifySensitiveLiteral` exempts RSA/Ed25519/EC P-256/P-384 SPKI base64 headers and public-key / certificate PEM blocks while still refusing private-key PEM headers (including bundles that pair a certificate with a private key), embedded `FLAG{…}` literals, non-base64 suffixes, and generic base64/hex blobs.
+
+### Added
+- **Showcase benchmark suite verdict (#608):** `BenchmarkReport` exposes `overallPassed` and `failedCaseIds` derived directly from the per-case `functionalCheckPassed` flags, so `--json` and `bla_benchmark` consumers read the same verdict that drives CLI exit code 2.
+
+### Fixed
+- **Skipped shields fail `bla defend` honestly (#602):** `defendTarget` reports `overallSuccess: false` when `protectionSkipped` is set (CLI exit 2, MCP `isError: true`, and no `hardenProject` success credit for an untouched artifact), while advisory `protectionWarnings` stay out of the verdict.
+- **Bounded audit walk truncation verdict (#604):** directory audits that hit the depth, per-directory entry, or per-file size cap report `reaSimulation.parseStatus: "partial"` alongside `walkSkipped`, instead of `"complete"` when `unreadableFiles` is empty.
+- **Output-registry listing cutoff honesty (#607):** `listKnownBlaOutputsWithStatus` marks `truncated: true` when the bounded walk stops at a depth limit or hits an unreadable entry, not only when the file cap is exceeded.
+- **Unreadable lint candidates become named gaps (#613):** `js-aes-unwrap`, `js-wasm-hydrate-dump`, `wasm-param-carrier`, and `panel-derive` discovery catch per-file read failures and emit a `buildWalkGapReport` naming the unreadable candidate instead of aborting the whole scan; tests cover both `readFileSync` and descriptor (`openSync`/`readSync`) gates.
+- **Single-file re-harden refusal (#614):** `collectHardenableArtifacts` checks `isKnownBlaOutput` for single-file targets too, refusing to shield registered BLA output a second time and pointing the caller at the source artifact.
+- **Real shared-buffer aliasing in `decompiler-illusion` (#610):** the emitted TypedArray decoy writes `_viewA[0]` and `_viewB[1]` at distinct indices and returns `_viewB[0] ^ _viewA[1]`, so the second write no longer clobbers the first and both values survive in the shared `ArrayBuffer`.
+- **Truthful WASM decoy metrics (#611):** `protectTarget` reports `res.exportDecoysInjected` and the sum of emitted export decoys, hardened code functions, and flower blocks instead of hard-coded `16` / `24` counts for every module.
+- **Conservative native score cap on unknown section status (#615):** `collectDefenseScoreGaps` keeps the `native-trailer-unmapped` cap (68) unless `nativeMappedSectionInjected === true`, and `verifyTarget` leaves the flag `undefined` rather than `false` when native inspection throws.
+- **Legacy manifest signature diagnostic (#609):** `verifyManifestFile` explains when an invalid signature lacks `canonicalization` (`sorted-keys-v1`) that the legacy signature covers the original key order, rather than reporting bare tampering.
+- **Version-sync failure guard (#601):** `scripts/sync-version.mjs` still skips absent (`ENOENT`) optional surfaces, but aggregates any present-surface read/parse/write failure and exits 1 so `npm run build` cannot ship a half-synced tree.
+
+### Documentation
+- **Node 22.23.4 floor alignment (#599):** the `node:sqlite` runtime rejection message and quick-start website copy (EN/ZH) state `>=22.23.4`, matching `package.json` `engines.node`.
+- **Published package name in CLI help and examples (#603):** first-use `npx` commands point at `bla-agents` (the package published on npm), keeping `bla-shield` documented as the installed console alias.
+
+## [3.10.6] — 2026-12-13
+
+Marker-free DEX/IL2CPP trailers, Apple plist entitlement-composition recognition, C1-safe CLI `--json` output, safe `out_dir` admission for mirror-writing tools, post-write PE layout validation, bounded esbuild source reads with honest skip summaries, truthful trailer-only/native section counters, streamed SQLite and apply/restore hashing, and an executable ASAR consumer contract, integrating 11 verified community PRs (thanks @DeryFerd; 401 test files / 2,342 tests passing).
+
+### Security
+- **Marker-free DEX and IL2CPP trailers (#588):** `protectAndroidDexBuffer` and `protectIl2cppMetadataBuffer` stop emitting the fixed `[BLA-DEX-SHIELD-V1]` / `[BLA-IL2CPP-SHIELD]` literals that let a static stripper drop every injected decoy in one grep; `auditTarget` recognizes hardened IL2CPP metadata structurally (`0xFAB11BAF` magic plus at least 16 `Enclave.Ring0.Tarpit_` literals), and the README benchmark tables reflect the shorter DEX trailer.
+- **Apple plist entitlement-composition recognition (#593):** `isApplePlistEnclaveShield` requires the real enclave authority value prefix (`com.apple.security.secure-enclave.ring0.`), vsock delegation CID, and canary credential, transport endpoint, and system diagnostic entries before XML or binary plists report `BLA_PROTECTED`, closing four-key marker spoofing in `bla audit` and `bla verify`.
+- **C1-safe CLI `--json` output (#595):** `stringifySanitizedJson` escapes characters outside printable ASCII as `\uXXXX` across all JSON emissions in `src/cli.ts`, so crafted artifact names carrying C1 controls such as `U+009B` / `U+009D` cannot reach 8-bit terminals while `JSON.parse` still returns the original values.
+- **Safe `out_dir` admission (#597):** `assertSafeOutDir` guards `encryptStrings` and `applyBindScope` before creating mirror trees, refusing filesystem roots, whole `.git` / `.hg` / `.svn` / `node_modules` path segments, and existing non-directory targets across both CLI flags and MCP write tools.
+- **Post-write PE layout validation (#594):** `protectNativeBinary` re-parses rewritten PE headers and section records with `validatePeLayoutAfterProtection` (matching the ELF64 check), refusing outputs whose section count, original section records, raw ranges, or `SizeOfImage` disagree with the emitted image.
+- **Bounded esbuild plugin source reads (#598):** `blaEsbuildPlugin` stats files before reading and skips sources above `MAX_BUNDLER_SOURCE_BYTES` (64 MiB, configurable via `maxSourceBytes`) through a shared `noteSkip` path that reports the real skip reason, rethrows the original transform error when `failBuildOnError` is set, and collapses oversized-file reasons into one ceiling entry in the build-end summary.
+
+### Fixed
+- **Honest trailer-only .NET and IL2CPP counters (#589):** `protectTarget` reports the actual `decoyMembersEmitted` / `decoyEntriesEmitted` returned by the .NET and IL2CPP shields instead of hard-coded `20` / `28`, and sets `binarySectionsPatched` to `0` because neither trailer-only shield patches PE sections.
+- **Honest native patched-section counts (#591):** `protectNativeBinary` counts `binarySectionsPatched` only for successful in-place injections and ELF/PE section headers actually written, so unsigned Mach-O and declined-injection trailer-only passes report `0` instead of format-based constants.
+
+### Performance
+- **Incremental SQLite business-table digest (#590):** `snapshotBusinessDatabase` streams rows (`StatementSync.iterate()` with a Node 22 fallback) into `digestTableRows`, computing a byte-identical SHA-256 over the row JSON without materializing one oversized string that could abort hardening with `RangeError: Invalid string length`.
+- **Chunked apply/restore artifact hashing (#596):** `harden-apply.ts` delegates `sha256OfFile` to the chunked `sha256File` helper in `run-evidence.ts` instead of buffering whole artifacts twice during promotion.
+
+### Tests
+- **Executable ASAR consumer contract (#592):** `tests/asar-consumer-contract.test.ts` packs a CommonJS archive, hardens it with `protectTarget`, unpacks the emitted archive, and executes `main.js` under Node, asserting byte-identical stdout against the original entry alongside a non-passthrough check.
+
 ## [3.10.5] — 2026-12-12
 
 Emitter-pinned WASM sidecar enforcement, descriptor-pinned bounded sidecar reads, format-aware audit and polymorph read ceilings, seal/bind-scope/PCAP truncation honesty, weave prose sanitization with verbatim file locators, reachable deception predicates, self-seal launch and re-pin disclosure, MCP `bla_doctor`/`bla_protect` `isError` parity with CLI exit codes, and public equivalence wording alignment, integrating 24 verified PRs (22 community PRs thanks @DeryFerd, plus Babel and Rollup updates; 390 test files / 2,307 tests passing).
