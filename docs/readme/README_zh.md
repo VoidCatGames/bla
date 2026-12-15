@@ -12,7 +12,7 @@
 
 **开源的 Counter-REA 蓝队防御 MCP 服务与 CLI 工具 —— 专为保护软件发布产物免受 AI 逆向分析代理（`morluto/rea`、自动化反编译与大模型逆向流水线）还原而设计，同时保持 100% 运行时等价。**
 
-[![npm version](https://img.shields.io/badge/npm-bla--agents_v3.10.9-2563eb?style=for-the-badge&logo=npm&logoColor=white)](https://www.npmjs.com/package/bla-agents)
+[![npm version](https://img.shields.io/badge/npm-bla--agents_v3.10.10-2563eb?style=for-the-badge&logo=npm&logoColor=white)](https://www.npmjs.com/package/bla-agents)
 [![GitHub Trending](https://img.shields.io/badge/GitHub_Trending-%235_Daily-7c3aed?style=for-the-badge&logo=github&logoColor=white)](https://trendshift.io/repositories/323569)
 [![MCP Server](https://img.shields.io/badge/MCP-31_项防御工具-0ea5e9?style=for-the-badge)](../cli-and-mcp.md)
 [![Formats](https://img.shields.io/badge/支持格式-26_种构建产物-0284c7?style=for-the-badge)](#支持的产物格式与覆盖矩阵)
@@ -266,7 +266,7 @@ BLA 将评测证据明确划分为四个层级，避免把模型估算与真实�
 | **进程启动 + 执行 — `balanced`（p50）** | 52.5 ms（未加固） | 64.6 ms | **配对开销比 1.16×** | 短生命周期 CLI 一次性序言/解析开销约 12 ms |
 | **进程启动 + 执行 — `bankrupt`（p50）** | 52.5 ms（未加固） | 63.9 ms | **配对开销比 1.32×** | 一次性开销约 11 ms；长驻服务启动后即摊销 |
 | **加固产物体积（`bankrupt`）** | 61,142 B | 5,000,060 B | **81.8× 字节数** | 每模块注入完整影子堆、诱饵调用图与蜜罐 SourceMap |
-| **自动化验证规模** | — | **249 个测试文件 · 1,725+ 项测试** | **4 个 CI 目标全绿** | Ubuntu（Node 22.23.4 & 24）、macOS（Node 24）、Windows（Node 24）+ CrackMe v6–v9 |
+| **自动化验证规模** | — | **完整测试套件（见 tests/）** | **4 个 CI 目标全绿** | Ubuntu（Node 22.23.4 & 24）、macOS（Node 24）、Windows（Node 24）+ CrackMe v6–v9 |
 
 本地复现构建基准：
 

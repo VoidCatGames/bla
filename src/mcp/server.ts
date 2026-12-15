@@ -90,9 +90,9 @@ import {
   planSidecarEntanglement,
 } from "../shields/runtime/sidecar-entangle.js";
 import {
-  detectBunStandaloneGraph,
+  detectBunStandaloneGraphInFile,
 } from "../shields/formats/bun-standalone.js";
-import { detectNativeEofAppendHazard } from "../shields/formats/native.js";
+import { detectNativeEofAppendHazardInFile } from "../shields/formats/native.js";
 import { runShowcaseBenchmark } from "../engine/benchmark.js";
 import {
   emitCompileTimeNativeHeader,
@@ -1685,10 +1685,12 @@ function plannedArtifactWrites(
 
   const format = detectArtifactFormat(inputPath);
   if (format === "native-elf" || format === "native-macho" || format === "native-pe") {
-    const bytes = readFileSync(inputPath);
+    // Bounded head/tail probes only: answering "would protect append a
+    // snapshot sidecar?" must never materialise a multi-hundred-MiB
+    // native binary in the MCP server before the confirmation prompt.
     const preserved =
-      detectBunStandaloneGraph(bytes).kind !== "none" ||
-      detectNativeEofAppendHazard(bytes) !== "none";
+      detectBunStandaloneGraphInFile(inputPath).kind !== "none" ||
+      detectNativeEofAppendHazardInFile(inputPath) !== "none";
     if (preserved) {
       planned.push(`${outputPath}.bunfs-snapshot`);
       if (args.sidecar_entangle === true) {
@@ -3050,7 +3052,7 @@ export async function handleMcpRequest(
             ? args.public_key_path : undefined;
           if (args.require_pinned_key === true && (!manifestPath || !publicKeyPath)) {
             verifyPayload.manifestVerification = {
-              ok: false, signed: false, pinned: false, artifactVerified: false,
+              ok: false, signed: false, pinned: false, authenticated: false, artifactVerified: false,
               reason: "require_pinned_key requires both manifest_path and public_key_path.",
             };
             refused = true;

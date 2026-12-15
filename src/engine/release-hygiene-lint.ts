@@ -258,6 +258,12 @@ export function discoverAndLintReleaseHygiene(
     onError: (gapPath) => {
       walkGaps.push(gapPath);
     },
+    // The file cap is reported only here (walk.ts): without it a tree with
+    // more candidates than the budget silently drops the tail and a leaked
+    // file sorting last reads as a clean tree.
+    onTruncated: (gapPath) => {
+      walkGaps.push(gapPath);
+    },
     accept: (fullPath, name) => {
       const lower = name.toLowerCase();
       const ext = extname(lower);
@@ -286,11 +292,11 @@ export function discoverAndLintReleaseHygiene(
       findings: [
         {
           kind: "release-hygiene-scan-truncated",
-          summary: `Release-hygiene scan of "${abs}" stopped at its depth limit or could not read ${walkGaps.length} directories, so a leaked .env, private key or debug-symbol file below that point would go unreported`,
+          summary: `Release-hygiene scan of "${abs}" stopped at its depth or file-count limit, or could not read ${walkGaps.length} path(s), so a leaked .env, private key or debug-symbol file below that point would go unreported`,
         },
       ],
       shouldRefuseBankrupt: false,
-      oneLineAdvice: `The release-hygiene walk over "${abs}" did not finish (${walkGaps.length} directories cut off); inspect the tree by hand before releasing.`,
+      oneLineAdvice: `The release-hygiene walk over "${abs}" did not finish (${walkGaps.length} cutoff/unreadable path(s)); inspect the tree by hand before releasing.`,
     });
   }
   return out;
