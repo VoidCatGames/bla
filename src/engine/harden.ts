@@ -14,7 +14,7 @@ import {
   resolveProjectSeed,
   type BlaProjectConfig,
 } from "../core/config.js";
-import { physicalPath } from "../core/output-path.js";
+import { assertSafeOutDir, physicalPath } from "../core/output-path.js";
 import { compileExcludeMatcher } from "../core/exclude.js";
 
 export { compileExcludeMatcher };
@@ -1503,6 +1503,12 @@ function resolveRuntimeEntries(absDir: string): ReadonlySet<string> {
 export function hardenProject(
   rawOptions: HardenProjectOptions = {},
 ): HardenProjectReport {
+  // Match MCP `bla_harden`, `encryptStrings`, and `applyBindScope`: an empty or
+  // whitespace-only output root means "use the default", not `process.cwd()`.
+  if (rawOptions.outputDirectory !== undefined && rawOptions.outputDirectory.trim().length === 0) {
+    const { outputDirectory: _emptyOutput, ...withoutEmptyOutput } = rawOptions;
+    rawOptions = withoutEmptyOutput;
+  }
   const absDir = resolve(rawOptions.directory ?? process.cwd());
   const projectStat = lstatUnlinkedPath(absDir);
   lstatUnlinkedPath(resolveBlaStateRoot(rawOptions.applyStateRoot));
@@ -1545,6 +1551,9 @@ export function hardenProject(
   }
 
   const stagingRoot = resolve(rawOptions.outputDirectory ?? join(stateDirectory, "staging"));
+  // Same admission as the mirror root: staging is written to before promotion,
+  // so a caller-supplied root must clear the shared gate first.
+  if (rawOptions.outputDirectory !== undefined) assertSafeOutDir(stagingRoot);
   lstatUnlinkedPath(stagingRoot);
   const projectConfig = loadProjectConfigFor(absDir);
   const configuredRoot = configuredBuildRoot(absDir, projectConfig);
@@ -2332,16 +2341,11 @@ function hardenProjectCore(
         );
       }
     }
-    const relFromProject = relative(absDir, outputRoot);
-    const checkSegments =
-      !isAbsolute(relFromProject) && !relFromProject.startsWith("..")
-        ? relFromProject.split(/[\\/]+/).filter(Boolean)
-        : [basename(outputRoot)];
-    for (const seg of checkSegments) {
-      if (seg === ".git" || seg === "node_modules" || seg === ".hg" || seg === ".svn") {
-        throw new Error(`Refusing to use protected directory as output: ${outputRoot}`);
-      }
-    }
+    // The mirror is a copy of the project, so the shared admission gate applies
+    // to the caller's path itself, not only to the part inside the project: an
+    // agent may point `output_directory` at another repo's `.git/hooks`, at a
+    // `node_modules` tree, or at a filesystem root, and nothing there reads it.
+    assertSafeOutDir(outputRoot);
   }
 
   const dryRun = options.dryRun === true;
