@@ -118,11 +118,14 @@ export function formatProtectionResult(res: ProtectionResult): string {
   const aEst = leadingAgentEstimate(res.afterAudit.agentEstimates);
   const tokenMult = (aEst.estimatedInputTokens / Math.max(1, bEst.estimatedInputTokens)).toFixed(1);
   const costMult = (aEst.estimatedCostUsd / Math.max(0.01, bEst.estimatedCostUsd)).toFixed(1);
+  const protectionHeadline = res.protectionSkipped !== undefined
+    ? `${ANSI.bold}${ANSI.red}🛡️  BLA Protection Skipped${ANSI.reset}`
+    : `${ANSI.bold}${ANSI.green}🛡️  BLA Adversarial Shield Successfully Injected!${ANSI.reset}`;
 
   return [
     formatBanner(),
     "",
-    `${ANSI.bold}${ANSI.green}🛡️  BLA Adversarial Shield Successfully Injected!${ANSI.reset} (${res.elapsedMs} ms)`,
+    `${protectionHeadline} (${res.elapsedMs} ms)`,
     "",
     `  ${ANSI.bold}Input Target:${ANSI.reset}      ${sanitizeTerminalText(res.inputPath)}`,
     `  ${ANSI.bold}Protected Output:${ANSI.reset}  ${ANSI.cyan}${sanitizeTerminalText(res.outputPath)}${ANSI.reset}`,
@@ -204,6 +207,13 @@ export function formatBenchmarkReport(bench: BenchmarkReport): string {
     `${ANSI.bold}Showcase Target                          | Before BLA (REA Alone)        | After BLA Shield (Poison + Tarpit)       | Token Mult | Fixture Check${ANSI.reset}`,
     `─────────────────────────────────────────┼───────────────────────────────┼──────────────────────────────────────────┼────────────┼──────────────`,
   ];
+
+  const skippedCaseIds = bench.skippedCaseIds ?? [];
+  if (bench.suiteComplete === false || skippedCaseIds.length > 0) {
+    lines.push(
+      `${ANSI.yellow}Skipped targets: ${sanitizeTerminalText(skippedCaseIds.join(", ") || "unnamed")} (suite incomplete)${ANSI.reset}`,
+    );
+  }
 
   for (const c of bench.cases) {
     const beforeCol = `${String(c.before.exposureScore).padStart(2)}/100 | ${c.before.estimatedTokens.toLocaleString().padStart(6)} tok | $${c.before.estimatedCostUsd.toFixed(2).padStart(5)}`;
@@ -341,10 +351,15 @@ export function formatSetupReport(res: SetupRunResult): string {
 }
 
 export function formatOneClickDefenseReport(rep: OneClickDefenseReport): string {
+  const defenseHeadline = rep.protection.protectionSkipped !== undefined
+    ? `${ANSI.bold}${ANSI.red}⚡ BLA One-Click Counter-REA Defense Protection Skipped${ANSI.reset}`
+    : rep.overallSuccess
+      ? `${ANSI.bold}${ANSI.blue}⚡ BLA One-Click Counter-REA Defense Hardening Complete!${ANSI.reset}`
+      : `${ANSI.bold}${ANSI.yellow}⚡ BLA One-Click Counter-REA Defense Hardening Completed with Warnings${ANSI.reset}`;
   const lines: string[] = [
     formatBanner(),
     "",
-    `${ANSI.bold}${ANSI.blue}⚡ BLA One-Click Counter-REA Defense Hardening Complete!${ANSI.reset}`,
+    defenseHeadline,
     "",
     `  ${ANSI.bold}Input Target:${ANSI.reset}      ${sanitizeTerminalText(rep.inputPath)}`,
     `  ${ANSI.bold}Hardened Output:${ANSI.reset}   ${ANSI.cyan}${sanitizeTerminalText(rep.outputPath)}${ANSI.reset}`,

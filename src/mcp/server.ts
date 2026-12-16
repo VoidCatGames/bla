@@ -5,7 +5,7 @@ import { verifyManifestFile } from "../core/manifest-verify.js";
 import { inspectReleaseExposure } from "../core/release-exposure.js";
 import { detectArtifactFormat } from "../core/detector.js";
 import { registerBlaOutput } from "../core/output-registry.js";
-import type { ProtectionIntensity } from "../core/types.js";
+import type { ArtifactFormat, ProtectionIntensity } from "../core/types.js";
 import { auditTarget } from "../engine/auditor.js";
 import { protectTarget, resolveProtectOutputPath } from "../engine/protector.js";
 import { verifyTarget, type VerifyTargetOptions } from "../engine/verifier.js";
@@ -108,6 +108,35 @@ import {
   WEAVE_DIRECTIVES_URI,
 } from "../shields/weave/weave-decoy.js";
 
+const DISCOVERY_FORMAT_VALUES = [
+  "javascript",
+  "typescript",
+  "electron-asar",
+  "sourcemap",
+  "html-bundle",
+  "wasm",
+  "python-source",
+  "python-pyc",
+  "native-elf",
+  "native-macho",
+  "native-pe",
+  "dotnet-managed",
+  "apple-plist",
+  "jvm-class",
+  "sqlite",
+  "model-safetensors",
+  "model-gguf",
+  "android-dex",
+  "il2cpp-metadata",
+  "archive-zip",
+  "android-apk",
+  "erlang-beam",
+  "evm-bytecode",
+  "pcap-capture",
+  "gpu-ptx",
+  "firmware-uf2",
+] as const satisfies readonly ArtifactFormat[];
+
 /** In-flight bla_harden AbortControllers keyed by JSON-RPC request id (issue #75). */
 const activeHardenAborts = new Map<string | number, AbortController>();
 
@@ -164,6 +193,7 @@ export interface McpPropertySchema {
   readonly items?: {
     readonly type: "string" | "boolean" | "number";
     readonly maxLength?: number;
+    readonly enum?: readonly string[];
   };
   /** Present when type is "array": upper bound on item count (JSON Schema `maxItems`). */
   readonly maxItems?: number;
@@ -521,6 +551,12 @@ const RAW_BLA_MCP_TOOLS: readonly McpToolDefinition[] = [
           items: { type: "string" },
           description:
             "Project-relative paths or globs to leave out, with the same syntax as bla_harden's exclude. Matching files are listed in excluded instead of artifacts.",
+        },
+        formats: {
+          type: "array",
+          items: { type: "string", enum: [...DISCOVERY_FORMAT_VALUES] },
+          description:
+            "Optional protectable-format filter. When present, discovery and pagination include only these formats.",
         },
       },
       additionalProperties: false,
@@ -2401,6 +2437,13 @@ export function validateMcpToolCall(
               message: `Invalid params for '${tool.name}': item ${i} in '${key}' exceeds the ${maxItemLen}-character limit (received ${(val[i] as string).length})`,
             };
           }
+          if (propSchema.items?.enum && !propSchema.items.enum.includes(val[i] as string)) {
+            return {
+              ok: false,
+              code: -32602,
+              message: `Invalid params for '${tool.name}': item ${i} in '${key}' must be one of [${propSchema.items.enum.join(", ")}], received '${val[i]}'`,
+            };
+          }
         }
       }
     }
@@ -2717,6 +2760,7 @@ export async function handleMcpRequest(
         const confirmed = args.confirm_overwrite === true;
         if (name === "bla_discover") {
           const offset = optionalOffset(args.offset);
+          const formats = stringListArg(args.formats);
           payload = discoverHardenTargets(
             typeof args.directory === "string" && args.directory.trim().length > 0
               ? args.directory
@@ -2729,6 +2773,7 @@ export async function handleMcpRequest(
               ...(stringListArg(args.exclude) !== undefined
                 ? { exclude: stringListArg(args.exclude)! }
                 : {}),
+              ...(formats !== undefined ? { formats: formats as ArtifactFormat[] } : {}),
             },
           );
         } else if (name === "bla_harden") {
@@ -3068,7 +3113,7 @@ export async function handleMcpRequest(
         } else if (name === "bla_benchmark") {
           const benchmark = await handlers.runShowcaseBenchmark();
           payload = benchmark;
-          refused = benchmark.cases.some((entry) => entry.functionalCheckPassed === false);
+          refused = !benchmark.overallPassed;
         } else if (name === "bla_emit_headers") {
           payload = handlers.emitCompileTimeNativeHeader(
             args.language as NativeHeaderLanguage,
@@ -3290,11 +3335,14 @@ export async function handleMcpRequest(
               : {}),
           };
           const dryRun = args.dry_run === true;
+          // Only files that would actually be written need overwrite
+          // confirmation: a file refused by the post-transform lint writes
+          // nothing even with confirm_overwrite.
           const clobbered = dryRun
             ? []
             : existingPaths(
                 encryptStrings({ ...encryptArgs, dryRun: true })
-                  .files.filter((f) => f.encryptedCount > 0)
+                  .files.filter((f) => f.encryptedCount > 0 && f.postLintClean !== false)
                   .map((f) => f.outPath),
               );
           if (clobbered.length > 0 && !confirmed) {
@@ -3313,7 +3361,7 @@ export async function handleMcpRequest(
               written.length > 0
                 ? { ...redacted, writeReceipt: writeReceipt(written, clobbered, confirmed) }
                 : redacted;
-            refused = report.status === "error";
+            refused = report.status === "error" || report.status === "refused";
           }
         } else if (name === "bla_lint_plaintext_secrets") {
           const allow = args.allow_plaintext_string === true;

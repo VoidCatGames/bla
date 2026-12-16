@@ -305,8 +305,16 @@ export function blaRollupPlugin(options: BlaBundlerPluginOptions = {}) {
         );
         this.emitFile({ type: "asset", fileName: mapName, source: honeyMap.jsonString });
         if (outputOptions.sourcemap && outputOptions.sourcemap !== "hidden") {
+          // The honey map is emitted at `mapName` (relative to the bundle root),
+          // so the URL has to keep that path. Using the basename pointed a chunk
+          // in a subdirectory at a map path that does not exist.
           const mapUrl = outputOptions.sourcemapBaseUrl
-            ? new URL(posix.basename(mapName), outputOptions.sourcemapBaseUrl).toString()
+            ? new URL(
+                mapName,
+                outputOptions.sourcemapBaseUrl.endsWith("/")
+                  ? outputOptions.sourcemapBaseUrl
+                  : `${outputOptions.sourcemapBaseUrl}/`,
+              ).toString()
             : posix.relative(posix.dirname(chunk.fileName), mapName);
           chunk.code += `\n//# sourceMappingURL=${mapUrl}\n`;
         }
@@ -486,8 +494,22 @@ export class BlaWebpackPlugin {
                 chaff,
               );
               const honeySource = createWebpackRawSource(honeyMap.jsonString);
-              if (assets[mapName]) compilation.updateAsset(mapName, honeySource);
-              else compilation.emitAsset?.(mapName, honeySource);
+              if (assets[mapName]) {
+                compilation.updateAsset(mapName, honeySource);
+              } else if (compilation.emitAsset) {
+                compilation.emitAsset(mapName, honeySource);
+              } else {
+                // No way to write the honey map: say so instead of dropping it
+                // silently, so the build report names the missing shield.
+                noteSkip(
+                  "honey source map could not be emitted: the compilation exposes no emitAsset",
+                  {
+                    fileName: mapName,
+                    failBuildOnError,
+                    onSkip: (f, reason) => skips.note(f, reason),
+                  },
+                );
+              }
             }
           }
           // Same honest build-end summary the Rollup plugin prints, routed
@@ -567,41 +589,66 @@ export function blaEsbuildPlugin(options: BlaBundlerPluginOptions = {}) {
         // named "my-node_modules-backup" is application code, not a dependency.
         if (args.path.split(/[/\\]/).includes("node_modules")) return null;
         const fs = await import("node:fs/promises");
-        // Stat before reading: the plugin buffers the whole source to shield it,
-        // so a chunk above the ceiling is reported and passed through untouched
-        // instead of being read twice over.
-        const stats = await fs.stat(args.path).catch(() => null);
-        if (stats !== null && stats.size > maxSourceBytes) {
-          return noteSkip(
-            `source is ${stats.size} bytes, above the ${maxSourceBytes}-byte shield ceiling`,
-            {
-              fileName: args.path,
-              failBuildOnError,
-              onSkip: (f, reason) => skips.note(f, reason),
-            },
+        // The plugin buffers the whole source to shield it, so a chunk above
+        // the ceiling is reported and passed through untouched instead of
+        // being read twice over. The ceiling is enforced on the descriptor the
+        // bytes come from: a `stat` taken before the open could understate a
+        // source that grew in between, and the whole file was then buffered
+        // past the advertised limit.
+        const handle = await fs.open(args.path, "r");
+        try {
+          const stats = await handle.stat();
+          if (stats.size > maxSourceBytes) {
+            return noteSkip(
+              `source is ${stats.size} bytes, above the ${maxSourceBytes}-byte shield ceiling`,
+              {
+                fileName: args.path,
+                failBuildOnError,
+                onSkip: (f, reason) => skips.note(f, reason),
+              },
+            );
+          }
+          const buffer = Buffer.allocUnsafe(stats.size);
+          let read = 0;
+          while (read < stats.size) {
+            const { bytesRead } = await handle.read(buffer, read, stats.size - read, read);
+            if (bytesRead === 0) break;
+            read += bytesRead;
+          }
+          if (read !== stats.size) {
+            return noteSkip(
+              "source changed while it was being read; skipped protection instead of shielding a partial file",
+              {
+                fileName: args.path,
+                failBuildOnError,
+                onSkip: (f, reason) => skips.note(f, reason),
+              },
+            );
+          }
+          const source = buffer.toString("utf8");
+          const loader = inferEsbuildLoader(args.path);
+          const shieldedCode = shieldOrPassThrough(
+            () =>
+              transformJavaScriptWithBlaShield(source, {
+                intensity,
+                seed: deriveSeedLabel(options.seed ?? "bla-esbuild", args.path),
+                filename: args.path,
+                loader,
+                // AST carrier detection under "auto" ignores comments and strings.
+                sourceType: inferJsCarrierFromPath(args.path),
+              }),
+            { fileName: args.path, failBuildOnError, onSkip: (f, reason) => skips.note(f, reason) },
           );
+          if (shieldedCode === null) {
+            return null; // esbuild falls back to reading the file as-is.
+          }
+          return {
+            contents: shieldedCode,
+            loader,
+          };
+        } finally {
+          await handle.close();
         }
-        const source = await fs.readFile(args.path, "utf8");
-        const loader = inferEsbuildLoader(args.path);
-        const shieldedCode = shieldOrPassThrough(
-          () =>
-            transformJavaScriptWithBlaShield(source, {
-              intensity,
-              seed: deriveSeedLabel(options.seed ?? "bla-esbuild", args.path),
-              filename: args.path,
-              loader,
-              // AST carrier detection under "auto" ignores comments and strings.
-              sourceType: inferJsCarrierFromPath(args.path),
-            }),
-          { fileName: args.path, failBuildOnError, onSkip: (f, reason) => skips.note(f, reason) },
-        );
-        if (shieldedCode === null) {
-          return null; // esbuild falls back to reading the file as-is.
-        }
-        return {
-          contents: shieldedCode,
-          loader,
-        };
       });
     },
   };
