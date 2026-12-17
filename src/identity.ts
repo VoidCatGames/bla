@@ -5,7 +5,7 @@ export const BLA_IDENTITY = Object.freeze({
   packageAlias: "bla-shield",
   cliBinary: "bla",
   cliAlias: "bla-agents",
-  version: "3.10.12",
+  version: "3.10.13",
   slogan: "Poison -> Exhaust -> Hallucinate. Make Reverse Engineering Bankrupt Again.",
   counterpart: {
     name: "REA",
@@ -17,6 +17,15 @@ export const BLA_IDENTITY = Object.freeze({
   mcpServerName: "bla",
   skillName: "blind-llm-agents",
 });
+
+/**
+ * Version of the `--json` report envelope the CLI prints.
+ *
+ * Agents and CI gates parse these reports; naming the shape lets a consumer
+ * detect a breaking field change instead of silently reading the wrong
+ * contract.
+ */
+export const BLA_REPORT_SCHEMA_VERSION = "bla-agents-report/v1" as const;
 
 /**
  * Exact internal resource limits & sentinels extracted from REA (`morluto/rea`):

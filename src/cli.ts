@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { readFileSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
-import { BLA_IDENTITY } from "./identity.js";
+import { BLA_IDENTITY, BLA_REPORT_SCHEMA_VERSION } from "./identity.js";
 import {
   initBlaConfig,
   loadBlaConfig,
@@ -12,7 +12,7 @@ import { inspectReleaseExposure } from "./core/release-exposure.js";
 import { buildSarifReport } from "./core/sarif.js";
 import { sanitizeTerminalText, stringifySanitizedJson } from "./core/terminal-text.js";
 import { verifyManifestFile } from "./core/manifest-verify.js";
-import { assertSafeOutDir } from "./core/output-path.js";
+import { assertSafeOutDir, physicalPath } from "./core/output-path.js";
 import type { ProtectionIntensity } from "./core/types.js";
 import { auditTarget } from "./engine/auditor.js";
 import { protectTarget, resolveProtectOutputPath, writeFileAtomicSync } from "./engine/protector.js";
@@ -62,6 +62,18 @@ import {
   formatVerificationReport,
 } from "./ui/reporter.js";
 
+/**
+ * Adds the report-envelope version to a JSON report. Human output and SARIF are
+ * untouched: SARIF carries its own `$schema`/`version` pair.
+ */
+function withReportSchemaVersion<T extends object>(report: T): T & { schemaVersion: string } {
+  return { ...report, schemaVersion: BLA_REPORT_SCHEMA_VERSION };
+}
+
+function printJsonReport(report: object): void {
+  console.log(stringifySanitizedJson(withReportSchemaVersion(report), null, 2));
+}
+
 function printHelp(): void {
   console.log(`${formatBanner()}
 
@@ -105,7 +117,7 @@ Commands:
   mcp                         Start the BLA Model Context Protocol (MCP) server over stdio
 
 Options:
-  -o, --output <path>         Output file or directory path (for protect / emit-headers)
+  -o, --output <path>         Output file or directory path (protect, emit-headers, audit, inspect-release)
   --base-dir <path>           Base directory for resolving relative sidecar paths (verify-sidecar)
   --in-place                  Overwrite input target in-place (for protect)
   --intensity <preset>        stealth | balanced | maximum | bankrupt
@@ -117,6 +129,7 @@ Options:
   --public-key <path>         Trusted ed25519 public key PEM for verify-manifest
   --require-pinned-key        verify-manifest: exit 2 unless --public-key authenticated the manifest
   --require-artifact          verify-manifest: exit 2 unless the protected artifact's SHA-256 was verified
+  --strict                    verify-weave: run every crown-jewel check (no post-harden exemptions)
   --llm-directives            Opt-in risky LLM directive layers (COPPA/medical bait, dual-use imitation, AI chat markers); OFF by default
   --weave-decoys              Opt-in structural weave decoys (Python customer-def / .pyc co_consts weave; JS AST weave already on); OFF by default
   --self-seal                 Opt-in self-seal / sibling-module integrity binding for JS/Node targets (issue #40.5); OFF by default
@@ -174,6 +187,8 @@ interface ParsedCliArgs {
   readonly baseDir?: string;
   readonly requirePinnedKey: boolean;
   readonly requireArtifact: boolean;
+  /** verify-weave: run every crown-jewel check, without the post-harden exemptions. */
+  readonly strict: boolean;
   readonly llmDirectives: boolean;
   readonly weaveDecoys: boolean;
   readonly selfSeal: boolean;
@@ -263,6 +278,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   let baseDir: string | undefined;
   let requirePinnedKey = false;
   let requireArtifact = false;
+  let strict = false;
   let llmDirectives = false;
   let weaveDecoys = false;
   let selfSeal = false;
@@ -414,6 +430,8 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       requirePinnedKey = true;
     } else if (arg === "--require-artifact") {
       requireArtifact = true;
+    } else if (arg === "--strict") {
+      strict = true;
     } else if (arg === "--llm-directives") {
       llmDirectives = true;
     } else if (arg === "--weave-decoys") {
@@ -622,13 +640,14 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     (command === "defend" ||
       command === "protect" ||
       command === "init" ||
-      (command === "emit-headers" && output !== undefined))
+      ((command === "emit-headers" || command === "audit" || command === "inspect-release") &&
+        output !== undefined))
   ) {
     argErrors.push(
       command === "defend" || command === "protect"
         ? `--dry-run is not implemented for '${command}' and would still write its output; use 'bla harden --dry-run' for a zero-write preview`
-        : command === "emit-headers"
-          ? "--dry-run is not implemented for 'emit-headers' and would still write its output; omit -o/--output to preview it on stdout"
+        : command === "emit-headers" || command === "audit" || command === "inspect-release"
+          ? `--dry-run is not implemented for '${command}' and would still write its output; omit -o/--output to preview it on stdout`
           : `--dry-run is not implemented for '${command}' and would still write its output`,
     );
   }
@@ -649,6 +668,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     ...(baseDir !== undefined ? { baseDir } : {}),
     requirePinnedKey,
     requireArtifact,
+    strict,
     llmDirectives,
     weaveDecoys,
     selfSeal,
@@ -825,8 +845,27 @@ function previewHardenRestore(directory: string): HardenApplyReport {
     removed,
     skippedModified,
     backupDirectory,
+    ...(problems.length === 0 && skippedModified.length > 0 ? { backupsKept: true } : {}),
     ...(unreadable.length > 0 ? { unreadable } : {}),
   };
+}
+
+/**
+ * Writes a rendered report to a caller-supplied path with the same admission
+ * every other writer applies (no VCS/dependency trees, no symlinked ancestors).
+ */
+function writeReportFile(target: string, contents: string, inputTarget: string): void {
+  const outPath = resolve(target);
+  const resolvedInput = resolve(inputTarget);
+  try {
+    if (statSync(resolvedInput).isFile() && physicalPath(outPath) === physicalPath(resolvedInput)) {
+      throw new Error(`Refusing to overwrite the scanned input file with a report: ${resolvedInput}`);
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  assertSafeOutDir(dirname(outPath));
+  writeFileAtomicSync(outPath, contents, "utf8");
 }
 
 export async function runCli(argv: readonly string[] = process.argv.slice(2)): Promise<number> {
@@ -942,7 +981,9 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
           return 1;
         }
         const report = inspectReleaseExposure(target);
-        console.log(stringifySanitizedJson(report, null, 2));
+        const rendered = stringifySanitizedJson(report, null, 2) ?? "";
+        if (parsed.output !== undefined) writeReportFile(parsed.output, `${rendered}\n`, target);
+        else console.log(rendered);
         return report.status === "complete" ? 0 : 2;
       }
 
@@ -974,7 +1015,11 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
               `${action} ${restored.restored?.length ?? 0} original file(s):\n${(restored.restored ?? []).map((f) => `  ↩ ${sanitizeTerminalText(f)}`).join("\n")}`,
             );
           } else if (restored.status === "nothing-to-restore") {
-            console.log("Nothing to restore: no build output here currently holds applied hardened files.");
+            console.log(
+              restored.backupsKept === true
+                ? "Nothing was put back: every applied file changed since apply, so restore left them alone."
+                : "Nothing to restore: no build output here currently holds applied hardened files.",
+            );
           } else {
             console.log(`Restore ${restored.status}: ${sanitizeTerminalText(restored.reason ?? "")}`);
           }
@@ -986,6 +1031,11 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
           if (!parsed.json && (restored.skippedModified?.length ?? 0) > 0) {
             console.log(
               `${parsed.dryRun ? "Would leave alone" : "Left alone"} (changed since apply, e.g. rebuilt): ${(restored.skippedModified ?? []).map((f) => sanitizeTerminalText(f)).join(", ")}`,
+            );
+          }
+          if (!parsed.json && restored.backupsKept === true) {
+            console.log(
+              `Kept the originals of the file(s) above in ${sanitizeTerminalText(restored.backupDirectory ?? "the state directory")}; the state entry was not dropped, so the backup is still usable.`,
             );
           }
           if (!parsed.json && (restored.unreadable?.length ?? 0) > 0) {
@@ -1057,7 +1107,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
           ...(parsed.output !== undefined ? { outputDirectory: parsed.output } : {}),
         });
         if (parsed.json) {
-          console.log(stringifySanitizedJson(report, null, 2));
+          printJsonReport(report);
         } else {
           console.log(formatHardenProjectReport(report));
         }
@@ -1144,7 +1194,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
             stringifySanitizedJson(buildSarifReport(report.beforeAudit, report.releaseExposure), null, 2),
           );
         } else if (parsed.json) {
-          console.log(stringifySanitizedJson(report, null, 2));
+          printJsonReport(report);
         } else {
           console.log(formatOneClickDefenseReport(report));
         }
@@ -1424,13 +1474,13 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
           return 1;
         }
         const report = auditTarget(target);
-        if (parsed.sarif) {
-          console.log(stringifySanitizedJson(buildSarifReport(report), null, 2));
-        } else if (parsed.json) {
-          console.log(stringifySanitizedJson(report, null, 2));
-        } else {
-          console.log(formatAuditReport(report));
-        }
+        const rendered = parsed.sarif
+          ? stringifySanitizedJson(buildSarifReport(report), null, 2)
+          : parsed.json
+            ? stringifySanitizedJson(withReportSchemaVersion(report), null, 2)
+            : formatAuditReport(report);
+        if (parsed.output !== undefined) writeReportFile(parsed.output, `${rendered ?? ""}\n`, target);
+        else console.log(rendered);
         // CI gating parity with defend/verify: exposureScore is 0 (fully shielded)
         // to 100 (completely exposed), so fail when it exceeds the threshold.
         if (parsed.failUnder !== undefined && report.exposureScore > parsed.failUnder) {
@@ -1522,7 +1572,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
               }
             : res;
         registerBlaOutput(finalRes.outputPath);
-        if (parsed.json) console.log(stringifySanitizedJson(finalRes, null, 2));
+        if (parsed.json) printJsonReport(finalRes);
         else console.log(formatProtectionResult(finalRes));
         // `protectionSkipped` means the engine recorded that a shield did not do
         // its work (e.g. an XML plist whose root is not a <dict>). Reporting
@@ -1557,7 +1607,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
           ...(parsed.selfSeal ? { selfSealEnabled: true } : {}),
           ...(parsed.sidecarEntangle ? { sidecarEntangleEnabled: true } : {}),
         });
-        if (parsed.json) console.log(stringifySanitizedJson(report, null, 2));
+        if (parsed.json) printJsonReport(report);
         else console.log(formatVerificationReport(report));
         if (parsed.failUnder !== undefined && report.defenseScore < parsed.failUnder) {
           return 2;
@@ -1569,7 +1619,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
         const bench = await runShowcaseBenchmark(
           parsed.seed !== undefined ? { seed: parsed.seed } : {},
         );
-        if (parsed.json) console.log(stringifySanitizedJson(bench, null, 2));
+        if (parsed.json) printJsonReport(bench);
         else console.log(formatBenchmarkReport(bench));
         return bench.overallPassed ? 0 : 2;
       }
@@ -1652,7 +1702,7 @@ export async function runCli(argv: readonly string[] = process.argv.slice(2)): P
 
       case "verify-weave": {
         const target = parsed.positionals[0] ?? process.cwd();
-        const report = verifyWeaveTarget(target);
+        const report = verifyWeaveTarget(target, { strict: parsed.strict });
         if (parsed.json) {
           console.log(stringifySanitizedJson(report, null, 2));
         } else {
