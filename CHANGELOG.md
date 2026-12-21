@@ -6,6 +6,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.10.18] — 2026-12-21
+
+Scoped integrity-coverage matrix lookup in `bla_verify`, UF2 firmware and Unity IL2CPP metadata probes in `bla doctor`, `self_seal_sibling_globs` on MCP `bla_protect`, and automatic browser WASM loader hook wiring for `sidecarEntangle` — integrating all 4 community PRs from #802–#805 (thanks @DeryFerd; 465 test files / 2,608 tests passing).
+
+### Added
+- **UF2 firmware and Unity IL2CPP metadata probes in `bla doctor` (#803, merged as `e4edba5`, thanks @DeryFerd):** `checkEngines` (`src/setup/doctor.ts`) now smoke-probes `protectUf2FirmwareBuffer` with a valid 512-byte UF2 block and `protectIl2cppMetadataBuffer` with a 256-byte `0xFAB11BAF` v29 metadata header, reporting `uf2FirmwareShield` and `il2cppMetadataShield` in `DoctorDiagnosticReport.engines` and `formatDoctorReport` (`src/ui/reporter.ts`).
+- **`self_seal_sibling_globs` on MCP `bla_protect` (#804, merged as `2d13aa9`, thanks @DeryFerd):** `bla_protect` accepts cwd-relative sibling glob patterns (capped at `MAX_STRING_ARRAY_ITEMS`, requiring `self_seal: true` and a non-empty list with `-32602` otherwise), expanding them into output-directory-relative `selfSealSiblingPaths` via `resolveSelfSealSiblingPathsWithStatus` (moved from `src/cli.ts` to `src/engine/protector.ts` and re-exported from the CLI) and surfacing walk-limit truncation in `protectionWarnings`.
+- **Browser WASM loader hook auto-wire (#805, merged as `9b7438e`, thanks @DeryFerd):** when `sidecarEntangle` is enabled and no same-directory Node loader matches, `protectTarget` and `hardenProject` now detect and auto-wire a safe same-directory browser `.js` / `.mjs` loader (`fetch` + async WebAssembly API, no Node-only APIs, no static user-module imports, no sync-only `new WebAssembly.Module`, not minified or already hooked) with the WebCrypto `bla.sidecar.v1` snippet from `src/shields/runtime/wasm-browser-sidecar-loader.ts`. `wasm-sidecar-entangle` credit and clearing `wasm-sidecar-host-verify-only` still require the hook and section to be written, and the gap summary in `src/engine/defense-score-honesty.ts` now names both Node and browser loaders.
+
+### Fixed
+- **Scoped integrity-coverage matrix proof in `verifyTarget` (#802, merged as `1de43d9`, thanks @DeryFerd):** `findApplicableCoverage` (`src/engine/verifier.ts`) no longer accepts a same-directory `integrity-coverage.json` that pins only unrelated sibling files as sidecar proof for the verified artifact; a non-empty matrix must pin the target by path (including `#site` entries) or SHA-256, while an empty same-directory matrix still fails explicitly instead of falling back to the target's own sidecar preamble.
+
+## [3.10.17] — 2026-12-20
+
+Descriptor-pinned identity checks on bounded file reads and harden run summaries, a symlink-safe and depth-bounded REA constant drift walk, `strict` mode on MCP `bla_verify_weave`, and five additional `bla doctor` shield probes — integrating all 5 community PRs from #797–#801 (thanks @DeryFerd; 463 test files / 2,594 tests passing).
+
+### Added
+- **`strict` mode on MCP `bla_verify_weave` (#797, merged as `41f7dc7`, thanks @DeryFerd):** `bla_verify_weave` now accepts an optional `strict` boolean and forwards `strict: true` to `verifyWeaveTarget`, disabling the post-harden labyrinth exemption so all crown-jewel checks run — matching `bla verify-weave --strict` (#755). Omitting `strict` or passing `false` preserves the existing default; documented in `docs/cli-and-mcp.md` and pinned by `tests/weave-verify-strict-mode.test.ts`.
+- **JVM, PCAP, GPU PTX, Apple plist, and .NET probes in `bla doctor` (#801, landed as `b8ad199` with review fixes, thanks @DeryFerd):** `checkEngines` (`src/setup/doctor.ts`) now smoke-probes `protectJvmClassBuffer`, `protectPcapCaptureBuffer`, `protectGpuPtxText`, `protectApplePlistBuffer`, and `protectDotnetManagedBuffer` against minimal valid fixtures (with JVMS §4.1 `CONSTANT_Class` entries for the JVM probe's `this_class` / `super_class`) and surfaces `jvmClassShield`, `pcapCaptureShield`, `gpuPtxShield`, `applePlistShield`, and `dotnetManagedShield` in the report and `formatDoctorReport` (`src/ui/reporter.ts`).
+
+### Security
+- **Descriptor identity pinning in `readBoundedRegularFile` (#800, merged as `7e1ae2e`, thanks @DeryFerd):** `readBoundedRegularFile` (`src/core/bounded-read.ts`) now compares the opened descriptor's `fstat` `dev`/`ino` against the pre-open `lstat` and returns `not-regular` when a regular file is swapped for another regular file between the check and `open`, matching the existing manifest-verifier discipline (`src/core/manifest-verify.ts`). Pinned by `tests/bounded-read-identity.test.ts`.
+- **Pinned no-follow harden run summary reads (#798, merged as `917e68a`, thanks @DeryFerd):** `readHardenRunSummary` (`src/engine/run-evidence.ts`) replaces `existsSync` / `statSync` / `readFileSync` with `lstatSync` + `readBoundedRegularFile`, so symlinked summaries and symlinked location directories (or Windows junctions) are refused as non-regular instead of read through, and the 8 MiB ceiling is enforced on the pinned descriptor's own `fstat` size while preserving the existing error-message contracts for `bla_verify` and `bla_run_lookup`.
+
+### Fixed
+- **Symlink-safe, depth-bounded REA constant drift walk (#799, merged as `691a1e4`, thanks @DeryFerd):** `walkFiles` in `scripts/verify-rea-constants.mjs` uses `lstatSync` and skips symlinks rather than following links outside the sibling REA checkout or into directory loops, and throws an explicit error if directory depth under `REA_ROOT/src` or `REA_ROOT/bridge` exceeds 32 so an unbounded scan never reports a false clean result.
+
 ## [3.10.16] — 2026-12-19
 
 Codex TOML literal and escaped quoted-key parsing, narrowed MCP setup ownership for direct `bla` binaries, full five-budget raised-precision JS string red-team probing, and dev/runtime dependency patch updates — integrating community PRs #788 and #791 plus #792 landed with review fixes (thanks @jeromeskiii and @DeryFerd; 462 test files / 2,585 tests passing).

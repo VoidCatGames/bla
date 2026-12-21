@@ -25,4 +25,32 @@ describe("doctor reports every empirically-verified shield", () => {
     expect(text).toContain("EVM Bytecode");
     expect(text).toContain("SQLite");
   });
+
+  it("probes the JVM, PCAP, GPU PTX, Apple plist and .NET shields", () => {
+    expect(report.engines.jvmClassShield).toBe("ready");
+    expect(report.engines.pcapCaptureShield).toBe("ready");
+    expect(report.engines.gpuPtxShield).toBe("ready");
+    expect(report.engines.applePlistShield).toBe("ready");
+    expect(report.engines.dotnetManagedShield).toBe("ready");
+  });
+
+  it("prints the remaining shield probes in the readiness report", () => {
+    const text = formatDoctorReport(report);
+    expect(text).toContain("JVM Class File");
+    expect(text).toContain("PCAP Capture");
+    expect(text).toContain("GPU PTX");
+    expect(text).toContain("Apple Property List");
+    expect(text).toContain(".NET Managed");
+  });
+
+  it("probes the UF2 firmware and IL2CPP metadata shields", () => {
+    expect(report.engines.uf2FirmwareShield).toBe("ready");
+    expect(report.engines.il2cppMetadataShield).toBe("ready");
+  });
+
+  it("prints the UF2 firmware and IL2CPP metadata probes in the readiness report", () => {
+    const text = formatDoctorReport(report);
+    expect(text).toContain("UF2 Firmware");
+    expect(text).toContain("IL2CPP Metadata");
+  });
 });
